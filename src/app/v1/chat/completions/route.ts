@@ -5,7 +5,7 @@
 import { NextRequest } from "next/server";
 import { MODEL_MAP, type Provider } from "@/lib/ai/types";
 import { generateChatId, formatSSEChunk, formatSSEDone, formatSSEError } from "@/lib/ai/sse-writer";
-import { selectCredential, getCredentialById, touchCredential } from "@/lib/ai/credential-store";
+import { selectCredential, getCredentialById, touchCredential, markCredentialInactive } from "@/lib/ai/credential-store";
 import { createServiceClient } from "@/storage/database/supabase-client";
 import { KimiAdapter } from "@/lib/ai/adapters/kimi";
 import { YuanbaoAdapter } from "@/lib/ai/adapters/yuanbao";
@@ -137,6 +137,20 @@ export async function POST(request: NextRequest) {
     // 更新 last_used_at
     await touchCredential(cred.id);
 
+    // ---- 3.5 Token 自动刷新（Kimi） ----
+    if (provider === "kimi") {
+      const kimiAdapter = new KimiAdapter();
+      const refreshResult = await kimiAdapter.ensureFreshToken(cred.credentials, cred.id);
+      if (refreshResult.refreshed) {
+        // 刷新成功，用新 token 替换凭据
+        cred.credentials = {
+          ...cred.credentials,
+          access_token: refreshResult.access_token,
+          refresh_token: refreshResult.refresh_token,
+        };
+      }
+    }
+
     // ---- 4. 构建 Adapter 并启动流 ----
     const chatId = generateChatId();
     const adapter = provider === "kimi" ? new KimiAdapter() : new YuanbaoAdapter();
@@ -193,6 +207,11 @@ export async function POST(request: NextRequest) {
             formatSSEChunk(chatId, modelId, { finish_reason: "stop" })
           ));
           controller.enqueue(encoder.encode(formatSSEDone()));
+
+          // 鉴权类错误 → 自动标记凭据不可用
+          if (message.includes("HTTP 401") || message.includes("已过期") || message.includes("token")) {
+            markCredentialInactive(cred.id, `对话失败: ${message}`).catch(() => {});
+          }
         } finally {
           controller.close();
 

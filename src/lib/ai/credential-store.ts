@@ -91,3 +91,47 @@ export async function getCredentialById(
   if (error || !data) return null;
   return data as CredentialRecord;
 }
+
+/** 标记凭据为不可用 */
+export async function markCredentialInactive(
+  id: number,
+  reason: string
+): Promise<void> {
+  const client = createServiceClient();
+  const { error } = await client
+    .from("credentials")
+    .update({
+      is_active: false,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", id);
+
+  if (error) {
+    console.error(`[CredentialStore] 标记凭据 #${id} 不可用失败:`, error.message);
+  } else {
+    console.warn(`[CredentialStore] 凭据 #${id} 已标记为不可用: ${reason}`);
+  }
+}
+
+/** 批量检查指定 provider 的所有活跃凭据，返回不可用的 ID 列表 */
+export async function healthCheckCredentials(
+  provider: Provider
+): Promise<{ id: number; label: string | null; reason: string }[]> {
+  const all = await getActiveCredentials(provider);
+  const failed: { id: number; label: string | null; reason: string }[] = [];
+
+  for (const cred of all) {
+    try {
+      const { getAdapter } = await import("./adapters/base");
+      const adapter = getAdapter(provider);
+      await adapter.getUserInfo(cred.credentials);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Unknown error";
+      failed.push({ id: cred.id, label: cred.label, reason });
+      // 自动标记为不可用
+      await markCredentialInactive(cred.id, reason);
+    }
+  }
+
+  return failed;
+}

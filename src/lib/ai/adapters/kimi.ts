@@ -14,6 +14,75 @@ interface KimiCreds {
   traffic_id?: string;
 }
 
+/** Token 刷新结果 */
+export interface TokenRefreshResult {
+  access_token: string;
+  refresh_token: string;
+  refreshed: boolean; // 是否执行了刷新
+}
+
+/** 检查 JWT 是否即将过期（提前 1 小时），返回 true 表示需要刷新 */
+function isTokenExpiring(token: string): boolean {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(
+      Buffer.from(parts[1], "base64url").toString("utf-8")
+    ) as { exp?: number };
+    if (!payload.exp) return false;
+    // 提前 1 小时判定为即将过期
+    return payload.exp * 1000 < Date.now() + 3600_000;
+  } catch {
+    return false;
+  }
+}
+
+/** 检查 JWT 是否已过期（无法使用） */
+function isTokenExpired(token: string): boolean {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(
+      Buffer.from(parts[1], "base64url").toString("utf-8")
+    ) as { exp?: number };
+    if (!payload.exp) return false;
+    return payload.exp * 1000 < Date.now();
+  } catch {
+    return false;
+  }
+}
+
+/** 刷新 Kimi Token */
+export async function refreshKimiToken(
+  refreshToken: string
+): Promise<{ access_token: string; refresh_token: string }> {
+  const resp = await fetch("https://kimi.moonshot.cn/api/auth/token/refresh", {
+    headers: {
+      Authorization: `Bearer ${refreshToken}`,
+      "x-msh-platform": "web",
+      "x-msh-version": "1.0.0",
+    },
+  });
+
+  if (!resp.ok) {
+    throw new Error(`Kimi Token 刷新失败: HTTP ${resp.status}`);
+  }
+
+  const data = (await resp.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+  };
+
+  if (!data.access_token || !data.refresh_token) {
+    throw new Error("Kimi Token 刷新响应缺少 token 字段");
+  }
+
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+  };
+}
+
 /** 构建通用请求头 */
 function buildHeaders(creds: KimiCreds): Record<string, string> {
   return {
@@ -226,20 +295,89 @@ export class KimiAdapter implements ChatAdapter {
     if (!creds.access_token) {
       throw new Error("Kimi 凭据缺少 access_token");
     }
-    // JWT exp 校验
+    // 已过期且无 refresh_token → 直接报错
+    if (isTokenExpired(creds.access_token) && !creds.refresh_token) {
+      throw new Error("Kimi access_token 已过期，且无 refresh_token 可刷新");
+    }
+  }
+
+  /**
+   * 确保凭据中的 access_token 有效，如果即将过期则自动刷新。
+   * 返回刷新结果（refreshed=true 表示已刷新，调用方需更新 DB）。
+   * 如果刷新失败，返回原始凭据（不抛错，让实际请求去验证）。
+   */
+  async ensureFreshToken(
+    credentials: Record<string, string>,
+    credentialId: number
+  ): Promise<TokenRefreshResult> {
+    const creds = credentials as unknown as KimiCreds;
+
+    // Token 仍有效且不即将过期 → 无需刷新
+    if (!isTokenExpiring(creds.access_token)) {
+      return {
+        access_token: creds.access_token,
+        refresh_token: creds.refresh_token ?? "",
+        refreshed: false,
+      };
+    }
+
+    // 即将过期或已过期 → 尝试刷新
+    if (!creds.refresh_token) {
+      console.warn(`[Kimi] Credential #${credentialId} token 即将过期但无 refresh_token`);
+      return {
+        access_token: creds.access_token,
+        refresh_token: "",
+        refreshed: false,
+      };
+    }
+
+    // refresh_token 也过期了 → 无法刷新
+    if (isTokenExpired(creds.refresh_token)) {
+      console.warn(`[Kimi] Credential #${credentialId} refresh_token 也已过期，无法刷新`);
+      return {
+        access_token: creds.access_token,
+        refresh_token: creds.refresh_token,
+        refreshed: false,
+      };
+    }
+
     try {
-      const parts = creds.access_token.split(".");
-      if (parts.length === 3) {
-        const payload = JSON.parse(
-          Buffer.from(parts[1], "base64url").toString("utf-8")
-        ) as { exp?: number };
-        if (payload.exp && payload.exp * 1000 < Date.now()) {
-          throw new Error("Kimi access_token 已过期");
-        }
+      console.log(`[Kimi] Credential #${credentialId} token 即将过期，自动刷新...`);
+      const result = await refreshKimiToken(creds.refresh_token);
+
+      // 更新 DB 中的凭据
+      const { createServiceClient } = await import("@/storage/database/supabase-client");
+      const client = createServiceClient();
+      const { error } = await client
+        .from("credentials")
+        .update({
+          credentials: {
+            ...credentials,
+            access_token: result.access_token,
+            refresh_token: result.refresh_token,
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", credentialId);
+
+      if (error) {
+        console.error(`[Kimi] 更新 DB 凭据失败:`, error.message);
+      } else {
+        console.log(`[Kimi] Credential #${credentialId} token 刷新成功并已更新 DB`);
       }
-    } catch (e) {
-      if (e instanceof Error && e.message.includes("已过期")) throw e;
-      // 解析失败不阻止，交给实际请求验证
+
+      return {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        refreshed: true,
+      };
+    } catch (err) {
+      console.error(`[Kimi] Token 刷新失败:`, err instanceof Error ? err.message : err);
+      return {
+        access_token: creds.access_token,
+        refresh_token: creds.refresh_token ?? "",
+        refreshed: false,
+      };
     }
   }
 
