@@ -291,14 +291,8 @@ function frameToDelta(frame: ParsedFrame): ChatDelta | null {
 
 export class KimiAdapter implements ChatAdapter {
   async validateCredentials(credentials: Record<string, string>): Promise<void> {
-    const creds = credentials as unknown as KimiCreds;
-    if (!creds.access_token) {
-      throw new Error("Kimi 凭据缺少 access_token");
-    }
-    // 已过期且无 refresh_token → 直接报错
-    if (isTokenExpired(creds.access_token) && !creds.refresh_token) {
-      throw new Error("Kimi access_token 已过期，且无 refresh_token 可刷新");
-    }
+    // 调用 getUserInfo 真正验证凭据是否有效
+    await this.getUserInfo(credentials);
   }
 
   /**
