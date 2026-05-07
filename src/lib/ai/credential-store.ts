@@ -1,0 +1,93 @@
+// ============================================================
+// AI Gateway — 凭据管理（从 Supabase DB 读取）
+// ============================================================
+
+import { createServiceClient } from "@/storage/database/supabase-client";
+import type { Provider } from "./types";
+
+/** DB 中的凭据记录 */
+export interface CredentialRecord {
+  id: number;
+  provider: Provider;
+  label: string | null;
+  credentials: Record<string, string>;
+  is_active: boolean;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 获取指定 provider 的活跃凭据列表 */
+export async function getActiveCredentials(
+  provider: Provider
+): Promise<CredentialRecord[]> {
+  const client = createServiceClient();
+  const { data, error } = await client
+    .from("credentials")
+    .select("*")
+    .eq("provider", provider)
+    .eq("is_active", true)
+    .order("last_used_at", { ascending: true, nullsFirst: true });
+
+  if (error) {
+    throw new Error(`Failed to fetch credentials: ${error.message}`);
+  }
+
+  return (data as CredentialRecord[]) ?? [];
+}
+
+/** 轮询选择凭据：选 last_used_at 最早的（或从未使用的） */
+export async function selectCredential(
+  provider: Provider,
+  preferId?: number
+): Promise<CredentialRecord> {
+  // 指定凭据 ID
+  if (preferId !== undefined) {
+    const client = createServiceClient();
+    const { data, error } = await client
+      .from("credentials")
+      .select("*")
+      .eq("id", preferId)
+      .eq("provider", provider)
+      .eq("is_active", true)
+      .single();
+
+    if (error || !data) {
+      throw new Error(
+        `Credential id=${preferId} not found or inactive for provider: ${provider}`
+      );
+    }
+    return data as CredentialRecord;
+  }
+
+  // 轮询选择
+  const all = await getActiveCredentials(provider);
+  if (all.length === 0) {
+    throw new Error(`No active credentials for provider: ${provider}`);
+  }
+  return all[0]; // last_used_at 最早的
+}
+
+/** 更新凭据的 last_used_at */
+export async function touchCredential(id: number): Promise<void> {
+  const client = createServiceClient();
+  await client
+    .from("credentials")
+    .update({ last_used_at: new Date().toISOString() })
+    .eq("id", id);
+}
+
+/** 获取指定 ID 的凭据（用于继续对话） */
+export async function getCredentialById(
+  id: number
+): Promise<CredentialRecord | null> {
+  const client = createServiceClient();
+  const { data, error } = await client
+    .from("credentials")
+    .select("*")
+    .eq("id", id)
+    .single();
+
+  if (error || !data) return null;
+  return data as CredentialRecord;
+}

@@ -1,0 +1,302 @@
+// ============================================================
+// Kimi K2 Adapter — Connect Streaming 协议
+// ============================================================
+
+import type { ChatAdapter, ChatDelta, ChatParams } from "../types";
+
+const BASE_URL = "https://www.kimi.com";
+const FILE_API_BASE = "https://www.kimi.com/apiv2-files";
+
+/** Kimi 凭据字段 */
+interface KimiCreds {
+  access_token: string;
+  refresh_token?: string;
+  traffic_id?: string;
+}
+
+/** 构建通用请求头 */
+function buildHeaders(creds: KimiCreds): Record<string, string> {
+  return {
+    Authorization: `Bearer ${creds.access_token}`,
+    "Content-Type": "application/connect+json",
+    "Connect-Protocol-Version": "1",
+    "x-msh-platform": "web",
+    "x-msh-session-id": "",
+    "x-msh-device-id": "",
+    "x-msh-version": "1.0.0",
+    "x-language": "zh-CN",
+    "r-timezone": "Asia/Shanghai",
+    "x-traffic-id": creds.traffic_id ?? "",
+    "User-Agent":
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+    Referer: "https://www.kimi.com/",
+  };
+}
+
+/** 构建 Chat 请求 payload */
+function buildChatPayload(
+  message: string,
+  thinking: boolean,
+  search: boolean,
+  chatId?: string
+): Record<string, unknown> {
+  const tools = search ? [{ type: "TOOL_TYPE_SEARCH", search: {} }] : [];
+  const payload: Record<string, unknown> = {
+    scenario: "SCENARIO_K2D5",
+    ...(chatId ? { chat_id: chatId } : {}),
+    tools,
+    message: {
+      role: "user",
+      blocks: [{ message_id: "", text: { content: message } }],
+      scenario: "SCENARIO_K2D5",
+    },
+    options: { thinking },
+  };
+  return payload;
+}
+
+/** 拼接两个 Uint8Array */
+function concatUint8Array(
+  a: Uint8Array<ArrayBufferLike>,
+  b: Uint8Array<ArrayBufferLike>
+): Uint8Array<ArrayBufferLike> {
+  const result = new Uint8Array(a.length + b.length);
+  result.set(a, 0);
+  result.set(b, a.length);
+  return result;
+}
+
+/** Connect 帧编码：1 byte flags + 4 bytes big-endian length + JSON body */
+function encodeConnectFrame(payload: Record<string, unknown>): Uint8Array {
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const len = jsonBytes.length;
+  const frame = new Uint8Array(5 + len);
+  frame[0] = 0x00; // flags: 无压缩
+  frame[1] = (len >>> 24) & 0xff;
+  frame[2] = (len >>> 16) & 0xff;
+  frame[3] = (len >>> 8) & 0xff;
+  frame[4] = len & 0xff;
+  frame.set(jsonBytes, 5);
+  return frame;
+}
+
+/** 解析后的帧 */
+interface ParsedFrame {
+  flags: number;
+  data: Record<string, unknown>;
+  isEos: boolean;
+}
+
+/** 从缓冲区解析所有完整帧，返回解析结果和剩余缓冲区 */
+function parseFrames(buffer: Uint8Array<ArrayBufferLike>): {
+  frames: ParsedFrame[];
+  remaining: Uint8Array<ArrayBufferLike>;
+} {
+  const frames: ParsedFrame[] = [];
+  let offset = 0;
+
+  while (offset + 5 <= buffer.length) {
+    const flags = buffer[offset];
+    const bodyLen =
+      ((buffer[offset + 1] & 0xff) << 24) |
+      ((buffer[offset + 2] & 0xff) << 16) |
+      ((buffer[offset + 3] & 0xff) << 8) |
+      (buffer[offset + 4] & 0xff);
+
+    if (offset + 5 + bodyLen > buffer.length) break; // 不完整帧
+
+    const bodyBytes = buffer.slice(offset + 5, offset + 5 + bodyLen);
+    try {
+      const data = JSON.parse(new TextDecoder().decode(bodyBytes)) as Record<
+        string,
+        unknown
+      >;
+      frames.push({
+        flags,
+        data,
+        isEos: (flags & 0x02) !== 0,
+      });
+    } catch {
+      // JSON 解析失败，跳过此帧
+    }
+    offset += 5 + bodyLen;
+  }
+
+  const remaining = buffer.slice(offset);
+  return { frames, remaining };
+}
+
+/** 从帧中提取 ChatDelta */
+function frameToDelta(frame: ParsedFrame): ChatDelta | null {
+  const d = frame.data;
+
+  // 错误帧
+  if (d.error) {
+    const err = d.error as { code?: string; details?: Array<{ debug?: { reason?: string } }> };
+    const reason = err.details?.[0]?.debug?.reason ?? err.code ?? "unknown";
+    throw new Error(`Kimi 错误帧: ${reason}`);
+  }
+
+  // 心跳帧
+  if (d.heartbeat !== undefined) return null;
+
+  // done 帧 — 不代表流结束（可能多次），由 isEos 判断
+  if (d.done !== undefined) return null;
+
+  // chat 对象 — 提取 chat.id
+  if (d.chat && typeof d.chat === "object") {
+    const chat = d.chat as { id?: string };
+    if (chat.id) {
+      return { platformConvId: chat.id };
+    }
+    return null;
+  }
+
+  // message 对象 — 状态更新
+  if (d.message && typeof d.message === "object") {
+    const msg = d.message as { status?: string; role?: string };
+    if (msg.status === "COMPLETED") {
+      return { finish_reason: "stop" };
+    }
+    return null;
+  }
+
+  // 增量帧 — op + mask + block
+  const op = d.op as string | undefined;
+  const mask = d.mask as string | undefined;
+  const block = d.block as Record<string, unknown> | undefined;
+  if (!op || !block) return null;
+
+  // 正文增量
+  if (op === "append" && mask === "block.text.content") {
+    const text = block.text as { content?: string } | undefined;
+    if (text?.content) return { content: text.content };
+  }
+  if (op === "set" && mask === "block.text") {
+    const text = block.text as { content?: string } | undefined;
+    if (text?.content) return { content: text.content };
+  }
+
+  // 思考增量
+  if (op === "append" && mask === "block.think.content") {
+    const think = block.think as { content?: string } | undefined;
+    if (think?.content) return { reasoning_content: think.content };
+  }
+  if (op === "set" && mask === "block.think") {
+    const think = block.think as { content?: string } | undefined;
+    if (think?.content) return { reasoning_content: think.content };
+  }
+
+  // 无 mask 的 set 帧
+  if (op === "set" && mask === undefined) {
+    if (block.text) {
+      const text = block.text as { content?: string };
+      if (text.content) return { content: text.content };
+    }
+    if (block.think) {
+      const think = block.think as { content?: string };
+      if (think.content) return { reasoning_content: think.content };
+    }
+  }
+
+  return null;
+}
+
+// ============================================================
+// KimiAdapter
+// ============================================================
+
+export class KimiAdapter implements ChatAdapter {
+  async validateCredentials(credentials: Record<string, string>): Promise<void> {
+    const creds = credentials as unknown as KimiCreds;
+    if (!creds.access_token) {
+      throw new Error("Kimi 凭据缺少 access_token");
+    }
+    // JWT exp 校验
+    try {
+      const parts = creds.access_token.split(".");
+      if (parts.length === 3) {
+        const payload = JSON.parse(
+          Buffer.from(parts[1], "base64url").toString("utf-8")
+        ) as { exp?: number };
+        if (payload.exp && payload.exp * 1000 < Date.now()) {
+          throw new Error("Kimi access_token 已过期");
+        }
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes("已过期")) throw e;
+      // 解析失败不阻止，交给实际请求验证
+    }
+  }
+
+  async *chat(params: ChatParams): AsyncGenerator<ChatDelta> {
+    const creds = params.credentials as unknown as KimiCreds;
+    const headers = buildHeaders(creds);
+
+    // 构建 payload
+    const payload = buildChatPayload(
+      params.message,
+      params.thinking,
+      params.search,
+      params.conversationId
+    );
+
+    // 编码 Connect 帧
+    const frame = encodeConnectFrame(payload);
+
+    // 发起请求
+    const resp = await fetch(
+      `${BASE_URL}/apiv2/kimi.gateway.chat.v1.ChatService/Chat`,
+      {
+        method: "POST",
+        headers,
+        body: new Uint8Array(frame),
+      }
+    );
+
+    if (!resp.ok) {
+      throw new Error(`Kimi Chat 请求失败: HTTP ${resp.status}`);
+    }
+    if (!resp.body) {
+      throw new Error("Kimi Chat 响应无 body");
+    }
+
+    // 解析 Connect 帧流
+    const reader = resp.body.getReader();
+    let buffer: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer = concatUint8Array(buffer, value);
+        const { frames, remaining } = parseFrames(buffer);
+        buffer = remaining;
+
+        for (const f of frames) {
+          try {
+            const delta = frameToDelta(f);
+            if (delta) yield delta;
+          } catch (e) {
+            // 错误帧 → 在流中输出错误后结束
+            const msg = e instanceof Error ? e.message : "未知错误";
+            yield { content: `\n[错误] ${msg}` } as ChatDelta;
+            yield { finish_reason: "stop" };
+            return;
+          }
+
+          // EOS 帧标记流结束
+          if (f.isEos) {
+            return;
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    // 流结束但没收到 finish_reason，补一个
+    yield { finish_reason: "stop" };
+  }
+}

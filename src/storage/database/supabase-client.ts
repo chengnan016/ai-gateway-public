@@ -125,4 +125,9 @@ function getSupabaseClient(token?: string): SupabaseClient {
   });
 }
 
-export { loadEnv, getSupabaseCredentials, getSupabaseServiceRoleKey, getSupabaseClient };
+/** 创建 service_role 客户端（绕过 RLS） */
+function createServiceClient(): SupabaseClient {
+  return getSupabaseClient();
+}
+
+export { loadEnv, getSupabaseCredentials, getSupabaseServiceRoleKey, getSupabaseClient, createServiceClient };
