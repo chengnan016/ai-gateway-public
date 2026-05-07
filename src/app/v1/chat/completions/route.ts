@@ -33,7 +33,24 @@ function extractUserMessage(messages: Array<{ role: string; content: string }>):
   throw new Error("No user message found in messages array");
 }
 
+/** 获取客户端 IP */
+function getClientIp(request: NextRequest): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) return forwarded.split(",")[0].trim();
+  const realIp = request.headers.get("x-real-ip");
+  if (realIp) return realIp;
+  return "unknown";
+}
+
 export async function POST(request: NextRequest) {
+  const startTime = Date.now();
+  let logProvider = "";
+  let logModel = "";
+  let logCredentialId = 0;
+  let logOpenaiConvId = "";
+  let logStatus = "error";
+  let logErrorMessage = "";
+
   try {
     // ---- 1. 解析请求 ----
     const body = await request.json();
@@ -62,6 +79,8 @@ export async function POST(request: NextRequest) {
 
     const modelConfig = MODEL_MAP[modelId];
     const provider = modelConfig.provider;
+    logModel = modelId;
+    logProvider = provider;
 
     // 合并 thinking/search：请求体字段优先，否则取 model 默认值
     const finalThinking = thinking ?? modelConfig.thinking;
@@ -110,6 +129,7 @@ export async function POST(request: NextRequest) {
       // 新建对话：生成 openai_conv_id
       openaiConvId = `conv_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     }
+    logOpenaiConvId = openaiConvId;
 
     // ---- 3. 获取凭据 ----
     let cred: Awaited<ReturnType<typeof selectCredential>>;
@@ -136,6 +156,7 @@ export async function POST(request: NextRequest) {
 
     // 更新 last_used_at
     await touchCredential(cred.id);
+    logCredentialId = cred.id;
 
     // ---- 3.5 Token 自动刷新（Kimi） ----
     if (provider === "kimi") {
@@ -198,8 +219,11 @@ export async function POST(request: NextRequest) {
             formatSSEChunk(chatId, modelId, { finish_reason: "stop" })
           ));
           controller.enqueue(encoder.encode(formatSSEDone()));
+          logStatus = "success";
         } catch (err) {
           const message = err instanceof Error ? err.message : "Unknown error during streaming";
+          logStatus = "error";
+          logErrorMessage = message;
           controller.enqueue(encoder.encode(
             formatSSEError(chatId, modelId, message)
           ));
@@ -214,6 +238,21 @@ export async function POST(request: NextRequest) {
           }
         } finally {
           controller.close();
+
+          // 写入请求日志
+          const durationMs = Date.now() - startTime;
+          insertRequestLog({
+            openaiConvId: logOpenaiConvId,
+            provider: logProvider,
+            model: logModel,
+            credentialId: logCredentialId,
+            status: logStatus,
+            errorMessage: logErrorMessage,
+            durationMs,
+            clientIp: getClientIp(request),
+          }).catch((err) => {
+            console.error("[AI Gateway] Failed to insert request log:", err);
+          });
 
           // 异步写入/更新 conversations 表（不阻塞流）
           saveConversation(
@@ -242,6 +281,19 @@ export async function POST(request: NextRequest) {
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Internal server error";
+    // 参数校验等早期错误也记录日志
+    if (logModel) {
+      insertRequestLog({
+        openaiConvId: logOpenaiConvId,
+        provider: logProvider,
+        model: logModel,
+        credentialId: logCredentialId,
+        status: "error",
+        errorMessage: message,
+        durationMs: Date.now() - startTime,
+        clientIp: getClientIp(request),
+      }).catch(() => {});
+    }
     return errorResponse("internal_error", message, 500);
   }
 }
@@ -302,4 +354,28 @@ interface ChatDelta {
   reasoning_content?: string;
   finish_reason?: "stop" | null;
   platformConvId?: string;
+}
+
+/** 异步写入请求日志 */
+async function insertRequestLog(params: {
+  openaiConvId: string;
+  provider: string;
+  model: string;
+  credentialId: number;
+  status: string;
+  errorMessage: string;
+  durationMs: number;
+  clientIp: string;
+}): Promise<void> {
+  const client = createServiceClient();
+  await client.from("request_logs").insert({
+    openai_conv_id: params.openaiConvId || null,
+    provider: params.provider,
+    model: params.model,
+    credential_id: params.credentialId || null,
+    status: params.status,
+    error_message: params.errorMessage || null,
+    duration_ms: params.durationMs,
+    client_ip: params.clientIp,
+  });
 }

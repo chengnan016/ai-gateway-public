@@ -41,6 +41,30 @@ export const credentials = pgTable(
 	]
 );
 
+export const requestLogs = pgTable(
+	"request_logs",
+	{
+		id: serial("id").primaryKey(),
+		openaiConvId: varchar("openai_conv_id", { length: 100 }),
+		provider: varchar("provider", { length: 50 }).notNull(),
+		model: varchar("model", { length: 100 }).notNull(),
+		credentialId: integer("credential_id").references(() => credentials.id),
+		status: varchar("status", { length: 20 }).default("success").notNull(),
+		errorMessage: text("error_message"),
+		inputTokens: integer("input_tokens"),
+		outputTokens: integer("output_tokens"),
+		durationMs: integer("duration_ms"),
+		clientIp: varchar("client_ip", { length: 50 }),
+		createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+	},
+	(table) => [
+		index("request_logs_created_at_idx").on(table.createdAt),
+		index("request_logs_provider_idx").on(table.provider),
+		index("request_logs_model_idx").on(table.model),
+		index("request_logs_status_idx").on(table.status),
+	]
+);
+
 export const conversations = pgTable(
 	"conversations",
 	{
