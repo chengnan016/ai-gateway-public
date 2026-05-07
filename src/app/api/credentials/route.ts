@@ -57,7 +57,21 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({ data: masked });
 }
 
-/** POST /api/credentials — 添加凭据 */
+/** 从凭据字段中提取平台用户 ID */
+function extractPlatformUserId(
+  provider: string,
+  credentials: Record<string, string>
+): string | null {
+  if (provider === "kimi") {
+    return credentials.traffic_id ?? null;
+  }
+  if (provider === "yuanbao") {
+    return credentials.hy_user ?? null;
+  }
+  return null;
+}
+
+/** POST /api/credentials — 添加凭据（同 provider+platform_user_id 自动更新） */
 export async function POST(request: NextRequest) {
   const authErr = verifyAdmin(request);
   if (authErr) return authErr;
@@ -108,10 +122,59 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // 提取平台用户 ID
+  const platformUserId = extractPlatformUserId(provider, credentials);
+
   const client = createServiceClient();
+
+  // Upsert 逻辑：同 provider + platform_user_id 存在则更新
+  if (platformUserId) {
+    const { data: existing } = await client
+      .from("credentials")
+      .select("id")
+      .eq("provider", provider)
+      .eq("platform_user_id", platformUserId)
+      .maybeSingle();
+
+    if (existing) {
+      // 更新已有凭据
+      const updates: Record<string, unknown> = {
+        credentials,
+        is_active: true,
+        updated_at: new Date().toISOString(),
+      };
+      if (label !== undefined) updates.label = label;
+
+      const { data, error } = await client
+        .from("credentials")
+        .update(updates)
+        .eq("id", existing.id)
+        .select()
+        .single();
+
+      if (error) {
+        return NextResponse.json({ error: error.message }, { status: 500 });
+      }
+
+      return NextResponse.json({
+        data: {
+          ...data,
+          credentials: maskCredentials(data.credentials as Record<string, string>),
+        },
+        action: "updated",
+      });
+    }
+  }
+
+  // 新建凭据
   const { data, error } = await client
     .from("credentials")
-    .insert({ provider, label: label ?? null, credentials })
+    .insert({
+      provider,
+      platform_user_id: platformUserId,
+      label: label ?? null,
+      credentials,
+    })
     .select()
     .single();
 
@@ -127,6 +190,7 @@ export async function POST(request: NextRequest) {
           data.credentials as Record<string, string>
         ),
       },
+      action: "created",
     },
     { status: 201 }
   );

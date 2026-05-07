@@ -27,6 +27,7 @@ export const credentials = pgTable(
 	{
 		id: serial("id").primaryKey(),
 		provider: varchar("provider", { length: 50 }).notNull(),
+		platformUserId: varchar("platform_user_id", { length: 100 }),
 		label: varchar("label", { length: 100 }),
 		credentials: jsonb("credentials").notNull(),
 		isActive: boolean("is_active").default(true).notNull(),
@@ -36,6 +37,7 @@ export const credentials = pgTable(
 	},
 	(table) => [
 		index("credentials_provider_idx").on(table.provider),
+		uniqueIndex("credentials_provider_user_idx").on(table.provider, table.platformUserId),
 	]
 );
 
