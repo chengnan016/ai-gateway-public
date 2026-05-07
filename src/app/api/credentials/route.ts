@@ -86,7 +86,7 @@ export async function POST(request: NextRequest) {
 
   // 校验凭据字段
   if (provider === "kimi") {
-    const required = ["access_token", "refresh_token", "traffic_id"];
+    const required = ["access_token", "refresh_token"];
     const missing = required.filter((k) => !credentials[k]);
     if (missing.length > 0) {
       return NextResponse.json(
@@ -109,7 +109,7 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // 调用平台接口获取真实用户信息
+  // 调用平台接口获取真实用户信息（失败则拒绝新增）
   const adapter = getAdapter(provider as "kimi" | "yuanbao");
   let platformUserId: string;
   let platformNickname: string;
@@ -124,6 +124,11 @@ export async function POST(request: NextRequest) {
       { error: `凭据验证失败: ${msg}` },
       { status: 401 }
     );
+  }
+
+  // 自动填充平台必要字段（从 getUserInfo 返回值补充，无需用户手动传入）
+  if (provider === "kimi" && !credentials.traffic_id) {
+    credentials.traffic_id = platformUserId;
   }
 
   const client = createServiceClient();
