@@ -30,6 +30,8 @@
 │   │   │   └── env/              # 环境变量读取
 │   │   └── v1/             # OpenAI 兼容 API
 │   │       ├── models/route.ts           # GET /v1/models
+│   │       ├── files/route.ts            # POST/GET /v1/files
+│   │       ├── files/[fileId]/route.ts   # GET/DELETE /v1/files/:id
 │   │       └── chat/completions/route.ts # POST /v1/chat/completions
 │   ├── components/ui/      # shadcn/ui 组件库
 │   ├── lib/
@@ -60,9 +62,11 @@
 
 | 表 | 用途 | 关键字段 |
 |---|------|---------|
+| uploaded_files | 上传文件元数据 | id, file_id, filename, content_type, size, s3_key, purpose, status, platform_file_refs(JSONB) |
 | tests | 测试 CRUD | id, name, description, file_key |
-| credentials | 平台凭据（多账号） | id, provider, label, credentials(JSONB), is_active, last_used_at |
+| credentials | 平台凭据（多账号） | id, provider, label, credentials(JSONB), is_active, last_used_at, platform_user_id |
 | conversations | 会话映射 | id, openai_conv_id, provider, platform_conv_id, model, credential_id |
+| request_logs | 请求日志 | id, openai_conv_id, provider, model, credential_id, status, error_message, duration_ms, client_ip, created_at |
 | health_check | 系统健康检查 | id, status |
 
 ## API 接口
@@ -72,7 +76,11 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | /v1/models | 模型列表 |
-| POST | /v1/chat/completions | 聊天（仅 stream=true，Stateful 模式） |
+| POST | /v1/files | 上传文件（multipart，≤20MB） |
+| GET | /v1/files | 列出文件 |
+| GET | /v1/files/{id} | 获取文件信息 |
+| DELETE | /v1/files/{id} | 删除文件 |
+| POST | /v1/chat/completions | 聊天（仅 stream=true，Stateful 模式，支持 file_ids） |
 
 支持的 model：kimi-k2, kimi-k2-thinking, kimi-k2-search, kimi-k2-thinking-search, yuanbao-hy3, yuanbao-t1, yuanbao-t1-search
 
@@ -95,27 +103,38 @@
 | GET/POST/PUT/DELETE | /api/tests | tests 表 CRUD |
 | POST/GET/DELETE | /api/upload | 文件上传/下载 (S3) |
 | GET | /api/env?key=xxx | 环境变量读取 |
+| GET | /api/logs | 请求日志查询（支持 provider/model/status 过滤） |
+| GET | /api/logs/stats | 请求日志统计 |
+| GET | /api/conversations | 会话列表查询 |
+| GET | /api/conversations/[id]/messages | 会话消息历史 |
+| POST | /api/credentials/health-check | 凭据健康检查 |
 
 ## 核心架构
 
 ### 请求流程
 
 ```
-1. 解析请求 (model, messages 最后一条, thinking, search)
+1. 解析请求 (model, messages 最后一条, thinking, search, file_ids)
 2. 校验 model → MODEL_MAP
 3. 检查 x-conversation-id
    ├─ 有 → 查 conversations 表 → 用绑定凭据继续对话
    └─ 无 → 新建对话，轮询选凭据
 4. 凭据预检 validateCredentials()
-5. 调用 Adapter.chat() → AsyncGenerator<ChatDelta>
-6. 流式输出 OpenAI SSE 格式
-7. 新会话写 conversations 表
+5. 解析 file_ids → 查缓存/下载 S3 → 调用 uploadFile → 写缓存 → 传入 chatParams
+6. Token 自动刷新 ensureFreshToken()（Kimi）
+7. 调用 Adapter.chat() → AsyncGenerator<ChatDelta>
+8. 流式输出 OpenAI SSE 格式
+9. 新会话写 conversations 表
+10. 写入请求日志
 ```
 
 ### ChatAdapter 接口
 
 - `chat(params: ChatParams): AsyncGenerator<ChatDelta>` — 流式对话
 - `validateCredentials(credentials): Promise<boolean>` — 凭据预检
+- `getUserInfo(credentials): Promise<PlatformUserInfo>` — 获取平台用户信息
+- `getConversationMessages(credentials, platformConvId): Promise<ConversationMessage[]>` — 获取对话历史
+- `uploadFile(credentials, fileBuffer, filename, contentType): Promise<PlatformFileRef>` — 上传文件到平台
 
 ### Kimi Adapter 要点
 
@@ -123,6 +142,8 @@
 - 新建对话不传 chat_id，从帧中提取 chat.id
 - 思考内容：block.think.content → delta.reasoning_content
 - 正文内容：block.text.content → delta.content
+- 文件上传：POST /apiv2-files/file/upload（multipart）→ POST /apiv2-files/file/parse（轮询解析）→ chat payload 传 file_ids
+- Token 自动刷新：JWT exp 检查 + /api/auth/token/refresh
 
 ### 元宝 Adapter 要点
 
@@ -131,6 +152,8 @@
 - 再聊天 POST /api/chat/{conversationId}
 - thinking 事件：deepSearch → delta.reasoning_content
 - 正文事件：text → delta.content
+- 文件上传：genUploadInfo → COS HMAC-SHA1 签名上传 → asyncFileParse → chat payload 传 multimedia 字段
+- 内容过滤：cleanYuanbaoContent 清除 `[](@mark_underline=N)`、`[](@replace=xxx)` 等标记
 
 ## 开发规范
 

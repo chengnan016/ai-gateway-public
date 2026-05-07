@@ -11,8 +11,13 @@ Base URL: `http://<host>:5000`
 - [OpenAI 兼容接口](#openai-兼容接口)
   - [模型列表](#模型列表)
   - [聊天补全](#聊天补全)
+  - [文件上传](#文件上传)
+  - [文件列表](#文件列表)
+  - [获取文件信息](#获取文件信息)
+  - [删除文件](#删除文件)
   - [支持的模型](#支持的模型)
   - [多轮对话](#多轮对话)
+  - [带文件对话](#带文件对话)
   - [SSE 流式格式](#sse-流式格式)
   - [错误码](#错误码)
 - [凭据管理接口](#凭据管理接口)
@@ -83,6 +88,7 @@ POST /v1/chat/completions
 | stream | boolean | 否 | 默认 `true`，仅支持 `true` |
 | thinking | boolean | 否 | 启用思考模式，不传则按 model 默认值 |
 | search | boolean | 否 | 启用联网搜索，不传则按 model 默认值 |
+| file_ids | string[] | 否 | 文件 ID 列表，通过 `/v1/files` 上传获取 |
 
 **请求头**
 
@@ -148,6 +154,118 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 
 ---
 
+### 文件上传
+
+```
+POST /v1/files
+```
+
+上传文件用于后续对话引用。文件暂存 S3，对话时自动上传到目标平台。
+
+**请求格式**：`multipart/form-data`
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| file | File | 是 | 文件，最大 20MB |
+| purpose | string | 否 | 用途，默认 `assistants` |
+
+**请求示例**
+
+```bash
+curl -X POST http://localhost:5000/v1/files \
+  -F "file=@/path/to/document.pdf" \
+  -F "purpose=assistants"
+```
+
+**响应示例**
+
+```json
+{
+  "id": "file-61557f73a1ba4aeb9dde7335",
+  "object": "file",
+  "bytes": 1024,
+  "created_at": 1778163554,
+  "filename": "document.pdf",
+  "purpose": "assistants",
+  "status": "uploaded"
+}
+```
+
+---
+
+### 文件列表
+
+```
+GET /v1/files
+```
+
+列出所有已上传文件。
+
+**响应示例**
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "file-61557f73a1ba4aeb9dde7335",
+      "object": "file",
+      "bytes": 1024,
+      "created_at": 1778163554,
+      "filename": "document.pdf",
+      "purpose": "assistants",
+      "status": "uploaded"
+    }
+  ]
+}
+```
+
+---
+
+### 获取文件信息
+
+```
+GET /v1/files/:file_id
+```
+
+获取单个文件信息。
+
+**响应示例**
+
+```json
+{
+  "id": "file-61557f73a1ba4aeb9dde7335",
+  "object": "file",
+  "bytes": 1024,
+  "created_at": 1778163554,
+  "filename": "document.pdf",
+  "purpose": "assistants",
+  "status": "uploaded"
+}
+```
+
+---
+
+### 删除文件
+
+```
+DELETE /v1/files/:file_id
+```
+
+删除文件（S3 + 数据库记录）。
+
+**响应示例**
+
+```json
+{
+  "id": "file-61557f73a1ba4aeb9dde7335",
+  "object": "file",
+  "deleted": true
+}
+```
+
+---
+
 ### 支持的模型
 
 | 模型 ID | 平台 | 思考模式 | 联网搜索 | 说明 |
@@ -179,6 +297,46 @@ curl -X POST http://localhost:5000/v1/chat/completions \
 - 继续对话时使用创建对话时绑定的凭据，不支持切换凭据
 - 如果绑定凭据被禁用或删除，继续对话将返回 401
 - `messages` 数组仅取最后一条 `role=user` 的消息，完整上下文由平台维护
+
+---
+
+### 带文件对话
+
+通过 `file_ids` 参数引用已上传文件，AI 可读取文件内容并回答相关问题。
+
+**工作原理**
+
+```
+1. 用户上传文件 → POST /v1/files → 获得 file_id
+2. 对话时传入 file_ids → Gateway 从 S3 取文件 → 上传到目标平台 → 带文件引用发对话
+3. 同一文件 + 同一凭据自动缓存平台引用，不重复上传
+```
+
+**请求示例**
+
+```bash
+# 1. 上传文件
+FILE_ID=$(curl -s -X POST http://localhost:5000/v1/files \
+  -F "file=@report.txt" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+# 2. 带文件对话
+curl -N -X POST http://localhost:5000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"kimi-k2\",
+    \"messages\": [{\"role\": \"user\", \"content\": \"请总结这个文件的内容\"}],
+    \"stream\": true,
+    \"file_ids\": [\"$FILE_ID\"]
+  }"
+```
+
+**注意事项**
+
+- 文件上传到平台发生在对话时，与对话使用同一凭据（确保凭据一致性）
+- 首次带文件的对话会额外消耗 2-10 秒（上传文件 + 等待平台解析），后续缓存命中后无此延迟
+- 继续对话时无需再传 `file_ids`，平台已关联文件
+- 文件大小限制 20MB
+- 支持常见文件格式：txt、pdf、doc/docx、csv、代码文件等（具体支持取决于目标平台）
 
 ---
 
@@ -235,9 +393,11 @@ data: [DONE]
 | HTTP 状态码 | code | 说明 |
 |-------------|------|------|
 | 400 | `invalid_request_error` | 请求参数错误（stream=false、空 messages、model 不匹配等） |
+| 400 | `invalid_request_error` | 文件不存在、文件格式不支持、文件过大 |
 | 401 | `authentication_error` | 无可用凭据、凭据被禁用、凭据不存在 |
 | 404 | `model_not_found` | 模型不存在 |
 | 404 | `conversation_not_found` | 会话 ID 对应的会话不存在 |
+| 429 | `rate_limit_error` | 请求频率超限（默认 60s/30次 per IP+model） |
 | 500 | `internal_error` | 服务内部错误 |
 
 **错误响应格式**
@@ -508,4 +668,11 @@ curl -N http://localhost:5000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "x-conversation-id: conv_xxxx" \
   -d '{"model":"kimi-k2","messages":[{"role":"user","content":"继续"}],"stream":true}'
+
+# 5. 带文件对话
+curl -X POST http://localhost:5000/v1/files -F "file=@report.txt"
+# 获得 file_id 后：
+curl -N http://localhost:5000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"kimi-k2","messages":[{"role":"user","content":"总结文件内容"}],"stream":true,"file_ids":["file-xxx"]}'
 ```
