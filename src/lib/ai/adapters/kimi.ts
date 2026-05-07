@@ -2,10 +2,10 @@
 // Kimi K2 Adapter — Connect Streaming 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo, PlatformFileRef } from "../types";
 
 const BASE_URL = "https://www.kimi.com";
-// const FILE_API_BASE = "https://www.kimi.com/apiv2-files"; // 文件上传预留
+const FILE_API_BASE = "https://www.kimi.com/apiv2-files";
 
 /** Kimi 凭据字段 */
 interface KimiCreds {
@@ -107,16 +107,28 @@ function buildChatPayload(
   message: string,
   thinking: boolean,
   search: boolean,
-  chatId?: string
+  chatId?: string,
+  fileReferences?: PlatformFileRef[]
 ): Record<string, unknown> {
   const tools = search ? [{ type: "TOOL_TYPE_SEARCH", search: {} }] : [];
+
+  // 构建 blocks：文本 + 文件引用
+  const blocks: Record<string, unknown>[] = [{ message_id: "", text: { content: message } }];
+  if (fileReferences) {
+    for (const ref of fileReferences) {
+      if (ref.kimi?.file_id) {
+        blocks.push({ file: { id: ref.kimi.file_id } });
+      }
+    }
+  }
+
   const payload: Record<string, unknown> = {
     scenario: "SCENARIO_K2D5",
     ...(chatId ? { chat_id: chatId } : {}),
     tools,
     message: {
       role: "user",
-      blocks: [{ message_id: "", text: { content: message } }],
+      blocks,
       scenario: "SCENARIO_K2D5",
     },
     options: { thinking },
@@ -402,7 +414,8 @@ export class KimiAdapter implements ChatAdapter {
       params.message,
       params.thinking,
       params.search,
-      params.conversationId
+      params.conversationId,
+      params.fileReferences
     );
 
     // 编码 Connect 帧
@@ -512,5 +525,82 @@ export class KimiAdapter implements ChatAdapter {
     }
 
     return messages;
+  }
+
+  /** 上传文件到 Kimi 平台 */
+  async uploadFile(params: {
+    fileBuffer: Buffer;
+    filename: string;
+    contentType: string;
+    credentials: Record<string, string>;
+  }): Promise<PlatformFileRef> {
+    const creds = params.credentials as unknown as KimiCreds;
+
+    // Step 1: 上传文件
+    const formData = new FormData();
+    const blob = new Blob([new Uint8Array(params.fileBuffer)], { type: params.contentType });
+    formData.append("file", blob, params.filename);
+    formData.append("type", "file");
+
+    const uploadResp = await fetch(`${FILE_API_BASE}/file/upload`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.access_token}`,
+        Origin: "https://www.kimi.com",
+      },
+      body: formData,
+    });
+
+    if (!uploadResp.ok) {
+      const text = await uploadResp.text().catch(() => "");
+      throw new Error(`Kimi 文件上传失败: HTTP ${uploadResp.status} ${text}`);
+    }
+
+    const uploadData = (await uploadResp.json()) as {
+      file?: { id?: string };
+    };
+    const fileId = uploadData.file?.id;
+    if (!fileId) {
+      throw new Error(`Kimi 文件上传返回缺少 file.id: ${JSON.stringify(uploadData)}`);
+    }
+
+    // Step 2: 轮询等待文件解析完成
+    const maxPolling = 15; // 最多 15 次，每次 2s，共 30s
+    for (let i = 0; i < maxPolling; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+
+      const parseResp = await fetch(
+        `${FILE_API_BASE}/kimi.gateway.file.v1.FileService/GetFileParseProgress`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${creds.access_token}`,
+          },
+          body: JSON.stringify({ file_ids: [fileId] }),
+        }
+      );
+
+      if (!parseResp.ok) {
+        console.warn(`[Kimi] 解析进度查询失败: HTTP ${parseResp.status}`);
+        continue;
+      }
+
+      const parseData = (await parseResp.json()) as {
+        progresses?: Array<{ fileId?: string; status?: string }>;
+      };
+
+      const progress = parseData.progresses?.find((p) => p.fileId === fileId);
+      if (progress?.status === "PROCESS_STATUS_SUCCESS") {
+        console.log(`[Kimi] 文件 ${fileId} 解析完成`);
+        return { kimi: { file_id: fileId } };
+      }
+      if (progress?.status === "PROCESS_STATUS_FAILED") {
+        throw new Error(`Kimi 文件解析失败: file_id=${fileId}`);
+      }
+      // PROCESS_STATUS_PENDING / PROCESS_STATUS_PROCESSING → 继续轮询
+    }
+
+    throw new Error(`Kimi 文件解析超时 (30s): file_id=${fileId}`);
   }
 }

@@ -64,6 +64,26 @@ export const requestLogs = pgTable(
 	]
 );
 
+export const uploadedFiles = pgTable(
+	"uploaded_files",
+	{
+		id: serial("id").primaryKey(),
+		fileId: varchar("file_id", { length: 64 }).notNull().unique(),
+		filename: varchar("filename", { length: 255 }).notNull(),
+		contentType: varchar("content_type", { length: 100 }).notNull(),
+		size: integer("size").notNull(),
+		s3Key: varchar("s3_key", { length: 500 }).notNull(),
+		purpose: varchar("purpose", { length: 50 }).default("assistants").notNull(),
+		status: varchar("status", { length: 20 }).default("uploaded").notNull(),
+		platformFileRefs: jsonb("platform_file_refs").default({}).notNull(),
+		createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+	},
+	(table) => [
+		index("uploaded_files_status_idx").on(table.status),
+		index("uploaded_files_created_at_idx").on(table.createdAt),
+	]
+);
+
 export const conversations = pgTable(
 	"conversations",
 	{

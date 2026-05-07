@@ -3,7 +3,7 @@
 // ============================================================
 
 import { NextRequest } from "next/server";
-import { MODEL_MAP } from "@/lib/ai/types";
+import { MODEL_MAP, PlatformFileRef } from "@/lib/ai/types";
 import { generateChatId, formatSSEChunk, formatSSEDone, formatSSEError } from "@/lib/ai/sse-writer";
 import { selectCredential, getCredentialById, touchCredential, markCredentialInactive } from "@/lib/ai/credential-store";
 import { createServiceClient } from "@/storage/database/supabase-client";
@@ -11,6 +11,7 @@ import { KimiAdapter } from "@/lib/ai/adapters/kimi";
 import { YuanbaoAdapter } from "@/lib/ai/adapters/yuanbao";
 import { checkRateLimit, getRateLimitHeaders } from "@/lib/ai/rate-limit";
 import { randomUUID } from "crypto";
+import { S3Storage } from "coze-coding-dev-sdk";
 
 /** 新建对话时最大重试次数（切换凭据重试） */
 const MAX_RETRY = 2;
@@ -58,12 +59,13 @@ export async function POST(request: NextRequest) {
   try {
     // ---- 1. 解析请求 ----
     const body = await request.json();
-    const { model: modelId, messages, stream: streamRequested, thinking, search } = body as {
+    const { model: modelId, messages, stream: streamRequested, thinking, search, file_ids: fileIds } = body as {
       model?: string;
       messages?: Array<{ role: string; content: string }>;
       stream?: boolean;
       thinking?: boolean;
       search?: boolean;
+      file_ids?: string[];
     };
 
     // 校验 model
@@ -258,7 +260,13 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // ---- 4. 构建 Adapter 并启动流 ----
+    // ---- 4. 文件处理（file_ids → PlatformFileRef[]） ----
+    let fileReferences: PlatformFileRef[] | undefined;
+    if (fileIds && fileIds.length > 0) {
+      fileReferences = await resolveFileReferences(fileIds, provider, effectiveCred.id, effectiveCred.credentials, adapter);
+    }
+
+    // ---- 5. 构建 Adapter 并启动流 ----
     const chatId = generateChatId();
 
     // 启动 SSE 流
@@ -280,6 +288,7 @@ export async function POST(request: NextRequest) {
             search: finalSearch,
             conversationId: isContinue ? platformConvId : "",
             credentials: effectiveCred.credentials,
+            fileReferences,
           };
 
           for await (const delta of adapter.chat(chatParams)) {
@@ -464,4 +473,114 @@ async function insertRequestLog(params: {
     duration_ms: params.durationMs,
     client_ip: params.clientIp,
   });
+}
+
+/** S3 客户端（用于下载已上传的文件） */
+const s3Storage = new S3Storage({
+  endpointUrl: process.env.COZE_BUCKET_ENDPOINT_URL,
+  accessKey: "",
+  secretKey: "",
+  bucketName: process.env.COZE_BUCKET_NAME,
+  region: "cn-beijing",
+});
+
+interface UploadedFileRow {
+  id: number;
+  file_id: string;
+  filename: string;
+  content_type: string;
+  size: number;
+  s3_key: string;
+  purpose: string;
+  status: string;
+  platform_file_refs: Record<string, PlatformFileRef>;
+  created_at: string;
+}
+
+/**
+ * 解析 file_ids → PlatformFileRef[]
+ * 1. 查 DB 获取文件元数据
+ * 2. 查缓存（platform_file_refs[credentialId]）
+ * 3. 缓存未命中 → 从 S3 下载 → adapter.uploadFile → 写缓存
+ */
+async function resolveFileReferences(
+  fileIds: string[],
+  provider: string,
+  credentialId: number,
+  credentials: Record<string, string>,
+  adapter: KimiAdapter | YuanbaoAdapter
+): Promise<PlatformFileRef[]> {
+  const client = createServiceClient();
+  const refs: PlatformFileRef[] = [];
+  const cacheUpdates: { fileId: string; refs: Record<string, PlatformFileRef> }[] = [];
+
+  for (const fid of fileIds) {
+    // 查 DB
+    const { data, error } = await client
+      .from("uploaded_files")
+      .select("*")
+      .eq("file_id", fid)
+      .eq("status", "uploaded")
+      .single();
+
+    if (error || !data) {
+      throw new Error(`File '${fid}' not found or already deleted`);
+    }
+
+    const row = data as UploadedFileRow;
+
+    // 检查缓存
+    const credKey = String(credentialId);
+    const cached = row.platform_file_refs?.[credKey];
+    if (cached) {
+      // 校验缓存中的引用与当前 provider 匹配
+      if ((provider === "kimi" && cached.kimi) || (provider === "yuanbao" && cached.yuanbao)) {
+        refs.push(cached);
+        continue;
+      }
+    }
+
+    // 缓存未命中 → 从 S3 下载
+    let fileBuffer: Buffer;
+    try {
+      const downloadUrl = await s3Storage.generatePresignedUrl({
+        key: row.s3_key,
+        expireTime: 300,
+      });
+      const fileResp = await fetch(downloadUrl);
+      if (!fileResp.ok) {
+        throw new Error(`S3 下载失败: HTTP ${fileResp.status}`);
+      }
+      fileBuffer = Buffer.from(await fileResp.arrayBuffer());
+    } catch (err) {
+      throw new Error(`下载文件 '${fid}' 失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 上传到平台
+    const platformRef = await adapter.uploadFile({
+      fileBuffer,
+      filename: row.filename,
+      contentType: row.content_type,
+      credentials,
+    });
+
+    refs.push(platformRef);
+
+    // 更新缓存
+    const updatedRefs = { ...row.platform_file_refs, [credKey]: platformRef };
+    cacheUpdates.push({ fileId: fid, refs: updatedRefs });
+  }
+
+  // 批量写缓存（异步不阻塞）
+  for (const update of cacheUpdates) {
+    client
+      .from("uploaded_files")
+      .update({ platform_file_refs: update.refs })
+      .eq("file_id", update.fileId)
+      .then(({ error }) => {
+        if (error) console.error(`[AI Gateway] 更新文件缓存失败 (${update.fileId}):`, error.message);
+      });
+  }
+
+  return refs;
 }

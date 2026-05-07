@@ -2,14 +2,15 @@
 // 元宝 Hy3 Adapter — SSE 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo, PlatformFileRef } from "../types";
+import { createHmac, createHash, randomBytes } from "crypto";
 
 const BASE_URL = "https://yuanbao.tencent.com";
 const AGENT_ID = "naQivTmsDa";
 
 /** 清理元宝自定义标记 */
 function cleanYuanbaoContent(text: string): string {
-  return text.replace(/\[\]\(@[a-zA-Z_]+=\d+\)/g, "");
+  return text.replace(/\[\]\(@[a-zA-Z_]+=[a-zA-Z0-9_]+\)/g, "");
 }
 
 /** 元宝凭据字段 */
@@ -41,13 +42,24 @@ function buildHeaders(creds: YuanbaoCreds): Record<string, string> {
 function buildChatPayload(
   message: string,
   thinking: boolean,
-  search: boolean
+  search: boolean,
+  fileReferences?: PlatformFileRef[]
 ): Record<string, unknown> {
   const chatModelId = thinking ? "hunyuan_t1" : "hunyuan_gpt_175B_0404";
   const supportFunctions = search
     ? ["openAutoSearchSwitch", "openInternetSearch"]
     : ["openAutoSearchSwitch", "autoInternetSearch"];
   const internetSearch = search ? "openInternetSearch" : "autoInternetSearch";
+
+  // 构建 multimedia 数组
+  const multimedia: Record<string, unknown>[] = [];
+  if (fileReferences) {
+    for (const ref of fileReferences) {
+      if (ref.yuanbao) {
+        multimedia.push(ref.yuanbao);
+      }
+    }
+  }
 
   return {
     model: "gpt_175B_0404",
@@ -68,7 +80,7 @@ function buildChatPayload(
         intentionStatus: true,
       },
     },
-    multimedia: [],
+    multimedia,
     supportHint: 1,
     chatModelExtInfo: JSON.stringify({
       modelId: "hunyuan_gpt_175B_0404",
@@ -247,7 +259,7 @@ export class YuanbaoAdapter implements ChatAdapter {
     }
 
     // 2. 构建 Chat 请求
-    const payload = buildChatPayload(params.message, params.thinking, params.search);
+    const payload = buildChatPayload(params.message, params.thinking, params.search, params.fileReferences);
     const chatResp = await fetch(`${BASE_URL}/api/chat/${conversationId}`, {
       method: "POST",
       headers: {
@@ -382,4 +394,150 @@ export class YuanbaoAdapter implements ChatAdapter {
 
     return messages;
   }
+
+  /** 上传文件到元宝平台 */
+  async uploadFile(params: {
+    fileBuffer: Buffer;
+    filename: string;
+    contentType: string;
+    credentials: Record<string, string>;
+  }): Promise<PlatformFileRef> {
+    const creds = params.credentials as unknown as YuanbaoCreds;
+    const headers = buildHeaders(creds);
+    headers["Content-Type"] = "application/json";
+
+    // Step 1: 获取上传凭证
+    const genResp = await fetch(`${BASE_URL}/api/resource/genUploadInfo`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        fileName: params.filename,
+        docFrom: "localDoc",
+        docOpenId: "",
+      }),
+    });
+
+    if (!genResp.ok) {
+      const text = await genResp.text().catch(() => "");
+      throw new Error(`元宝获取上传凭证失败: HTTP ${genResp.status} ${text}`);
+    }
+
+    const genData = (await genResp.json()) as {
+      bucketName?: string;
+      location?: string;
+      encryptTmpSecretId?: string;
+      encryptTmpSecretKey?: string;
+      encryptToken?: string;
+      startTime?: number;
+      expiredTime?: number;
+      resourceUrl?: string;
+      resourceID?: string;
+      supportAccelerate?: boolean;
+      accelerateDomain?: string;
+    };
+
+    if (!genData.bucketName || !genData.location || !genData.encryptTmpSecretId || !genData.encryptTmpSecretKey || !genData.startTime || !genData.expiredTime || !genData.resourceUrl || !genData.resourceID) {
+      throw new Error(`元宝上传凭证返回缺少必要字段: ${JSON.stringify(genData)}`);
+    }
+
+    // Step 2: COS HMAC-SHA1 签名 + 上传
+    const cosHost = `${genData.bucketName}.cos.accelerate.myqcloud.com`;
+    const signature = computeCOSSignature({
+      secretId: genData.encryptTmpSecretId,
+      secretKey: genData.encryptTmpSecretKey,
+      startTime: genData.startTime,
+      expiredTime: genData.expiredTime,
+      method: "put",
+      location: genData.location,
+      host: cosHost,
+    });
+
+    const cosResp = await fetch(`https://${cosHost}${genData.location}`, {
+      method: "PUT",
+      headers: {
+        Authorization: signature,
+        "x-cos-security-token": genData.encryptToken ?? "",
+        "Content-Type": params.contentType,
+      },
+      body: new Uint8Array(params.fileBuffer),
+    });
+
+    if (!cosResp.ok) {
+      const text = await cosResp.text().catch(() => "");
+      throw new Error(`元宝 COS 上传失败: HTTP ${cosResp.status} ${text}`);
+    }
+
+    // Step 3: 注册文件（asyncFileParse）
+    const isImage = params.contentType.startsWith("image/");
+    const parseResp = await fetch(`${BASE_URL}/api/resource/asyncFileParse`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        resourceList: [
+          {
+            resourceUrl: genData.resourceUrl,
+            type: isImage ? "image" : "code",
+            size: params.fileBuffer.length,
+            purpose: "doc_reparse",
+          },
+        ],
+      }),
+    });
+
+    if (!parseResp.ok) {
+      const text = await parseResp.text().catch(() => "");
+      throw new Error(`元宝注册文件失败: HTTP ${parseResp.status} ${text}`);
+    }
+
+    // 等待 1-2 秒让服务端解析
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+
+    // 构建 multimedia 对象
+    const fileId = randomBytes(8).toString("hex"); // 随机 16 位 hex
+    const signUrl = `https://${cosHost}${genData.location}`;
+
+    return {
+      yuanbao: {
+        type: isImage ? "image" : "code",
+        docType: isImage ? "image" : "code",
+        url: genData.resourceUrl!,
+        signUrl,
+        fileName: params.filename,
+        size: params.fileBuffer.length,
+        width: 0,
+        height: 0,
+        fileId,
+      },
+    };
+  }
+}
+
+/** 计算 COS HMAC-SHA1 签名 */
+function computeCOSSignature(params: {
+  secretId: string;
+  secretKey: string;
+  startTime: number;
+  expiredTime: number;
+  method: string;
+  location: string;
+  host: string;
+}): string {
+  const { secretId, secretKey, startTime, expiredTime, method, location, host } = params;
+
+  const keyTime = `${startTime};${expiredTime}`;
+  const signKey = createHmac("sha1", secretKey).update(keyTime).digest("hex");
+
+  const httpString = `${method}\n${location}\n\nhost=${host}\n`;
+  const stringToSign = `sha1\n${keyTime}\n${createHash("sha1").update(httpString).digest("hex")}\n`;
+  const signature = createHmac("sha1", signKey).update(stringToSign).digest("hex");
+
+  return [
+    `q-sign-algorithm=sha1`,
+    `q-ak=${secretId}`,
+    `q-sign-time=${keyTime}`,
+    `q-key-time=${keyTime}`,
+    `q-header-list=host`,
+    `q-url-param-list=`,
+    `q-signature=${signature}`,
+  ].join("&");
 }

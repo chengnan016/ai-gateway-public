@@ -15,6 +15,22 @@ export interface ChatDelta {
   platformConvId?: string;
 }
 
+/** 平台文件引用（上传后返回的平台侧标识） */
+export interface PlatformFileRef {
+  kimi?: { file_id: string };
+  yuanbao?: {
+    type: string;
+    docType: string;
+    url: string;
+    signUrl: string;
+    fileName: string;
+    size: number;
+    width: number;
+    height: number;
+    fileId: string;
+  };
+}
+
 /** ChatAdapter 输入参数 */
 export interface ChatParams {
   message: string;
@@ -24,6 +40,8 @@ export interface ChatParams {
   conversationId?: string;
   /** 平台凭据（已解密） */
   credentials: Record<string, string>;
+  /** 文件引用列表（平台上传后的引用，直接传入 chat payload） */
+  fileReferences?: PlatformFileRef[];
 }
 
 /** 平台用户信息 */
@@ -57,6 +75,13 @@ export interface ChatAdapter {
     conversationId: string,
     credentials: Record<string, string>
   ): Promise<ChatMessage[]>;
+  /** 上传文件到平台，返回平台侧文件引用 */
+  uploadFile(params: {
+    fileBuffer: Buffer;
+    filename: string;
+    contentType: string;
+    credentials: Record<string, string>;
+  }): Promise<PlatformFileRef>;
 }
 
 /** 模型配置 */
