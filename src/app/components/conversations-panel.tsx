@@ -39,7 +39,8 @@ export function ConversationsPanel({ refreshKey }: Props) {
   const fetchConversations = useCallback(
     async (p: number, append = false) => {
       try {
-        const res = await fetch(`/api/conversations?limit=20&page=${p}`);
+        const offset = (p - 1) * 20;
+        const res = await fetch(`/api/conversations?limit=20&offset=${offset}`);
         const data = await res.json();
         setConversations((prev) => (append ? [...prev, ...(data.data || [])] : data.data || []));
         setHasMore((data.data || []).length >= 20);

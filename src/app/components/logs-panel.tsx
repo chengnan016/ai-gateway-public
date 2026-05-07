@@ -39,7 +39,7 @@ export function LogsPanel() {
   const fetchLogs = useCallback(
     async (p: number, append = false) => {
       try {
-        const params = new URLSearchParams({ limit: '20', page: String(p) });
+        const params = new URLSearchParams({ limit: '20', offset: String((p - 1) * 20) });
         if (filterProvider) params.set('provider', filterProvider);
         if (filterModel) params.set('model', filterModel);
         if (filterStatus) params.set('status', filterStatus);
