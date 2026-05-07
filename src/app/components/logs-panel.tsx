@@ -105,7 +105,7 @@ export function LogsPanel() {
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
             <div className="text-xs text-zinc-400">成功率</div>
             <div className="text-xl font-semibold text-zinc-100">
-              {stats.success_rate.toFixed(1)}%
+              {(stats.success_rate ?? 0).toFixed(1)}%
             </div>
           </div>
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
