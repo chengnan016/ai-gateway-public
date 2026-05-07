@@ -142,6 +142,31 @@ function processSSEData(data: string): ChatDelta | null {
     return { finish_reason: "stop" };
   }
 
+  // 搜索步骤进度
+  if (type === "step" && typeof json.msg === "string") {
+    return { reasoning_content: json.msg as string };
+  }
+
+  // 搜索引用资料
+  if (type === "searchGuid") {
+    const title = typeof json.title === "string" ? (json.title as string) : "";
+    const docs = json.docs as Array<{ title?: string; url?: string }> | null;
+    if (title || docs) {
+      let msg = title || "搜索参考资料";
+      if (docs && docs.length > 0) {
+        msg += "\n" + docs
+          .slice(0, 5) // 最多展示 5 条
+          .map((d, i) => `  ${i + 1}. ${d.title || "无标题"}`)
+          .join("\n");
+        if (docs.length > 5) {
+          msg += `\n  ...及其他 ${docs.length - 5} 篇资料`;
+        }
+      }
+      return { reasoning_content: msg };
+    }
+    return null;
+  }
+
   // 其他事件忽略
   return null;
 }
