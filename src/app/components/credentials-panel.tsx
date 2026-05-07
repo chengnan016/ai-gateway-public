@@ -328,7 +328,7 @@ export function CredentialsPanel({ refreshKey }: Props) {
         )}
         {credentials.map((cred) => (
           <div
-            key={cred.id}
+            key={`cred-${cred.id}`}
             className={`border rounded-xl p-4 transition-colors ${
               cred.is_active
                 ? 'bg-zinc-800/50 border-zinc-700'

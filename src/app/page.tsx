@@ -224,7 +224,7 @@ function RecentLogs() {
     <div className="space-y-2">
       {logs.map((log) => (
         <div
-          key={log.id}
+          key={`dashboard-log-${log.id}`}
           className="flex items-center gap-3 bg-zinc-800/30 border border-zinc-800 rounded-lg px-4 py-2.5 text-sm"
         >
           <span

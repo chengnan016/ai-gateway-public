@@ -190,7 +190,7 @@ export function LogsPanel() {
               </tr>
             )}
             {logs.map((log) => (
-              <tr key={log.id} className="border-b border-zinc-800 hover:bg-zinc-800/30">
+              <tr key={`log-${log.id}`} className="border-b border-zinc-800 hover:bg-zinc-800/30">
                 <td className="py-2 px-3 text-zinc-400 whitespace-nowrap">
                   {new Date(log.created_at).toLocaleString('zh-CN')}
                 </td>

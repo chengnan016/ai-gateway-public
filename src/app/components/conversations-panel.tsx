@@ -98,7 +98,7 @@ export function ConversationsPanel({ refreshKey }: Props) {
         )}
         {conversations.map((conv) => (
           <div
-            key={conv.id}
+            key={`conv-${conv.id}`}
             className="border border-zinc-700 rounded-xl overflow-hidden"
           >
             <button
