@@ -152,10 +152,11 @@ function frameToDelta(frame: ParsedFrame): ChatDelta | null {
     return null;
   }
 
-  // message 对象 — 状态更新
+  // message 对象 — 状态更新（可能是独立帧或附带 op/mask）
   if (d.message && typeof d.message === "object") {
     const msg = d.message as { status?: string; role?: string };
-    if (msg.status === "COMPLETED") {
+    // Kimi 返回 MESSAGE_STATUS_COMPLETED
+    if (msg.status === "COMPLETED" || msg.status === "MESSAGE_STATUS_COMPLETED") {
       return { finish_reason: "stop" };
     }
     return null;
@@ -166,6 +167,19 @@ function frameToDelta(frame: ParsedFrame): ChatDelta | null {
   const mask = d.mask as string | undefined;
   const block = d.block as Record<string, unknown> | undefined;
   if (!op || !block) return null;
+
+  // 异常块 — 服务端过载、内容撤回等
+  if (mask === "block.exception" && block.exception) {
+    const exc = block.exception as {
+      error?: { reason?: string; localizedMessage?: { message?: string } };
+    };
+    const reason = exc.error?.reason ?? "unknown";
+    const localizedMsg = exc.error?.localizedMessage?.message;
+    if (reason === "REASON_COMPLETION_OVERLOADED") {
+      throw new Error(localizedMsg ?? "Kimi 服务繁忙，请稍后重试");
+    }
+    throw new Error(`Kimi 异常: ${reason}${localizedMsg ? ` - ${localizedMsg}` : ""}`);
+  }
 
   // 正文增量
   if (op === "append" && mask === "block.text.content") {
