@@ -16,13 +16,14 @@ interface RequestLog {
 }
 
 interface LogStats {
-  total_requests: number;
-  success_count: number;
-  error_count: number;
-  success_rate: number;
-  avg_duration_ms: number | null;
-  by_provider: Record<string, number>;
-  by_model: Record<string, number>;
+  totalRequests: number;
+  successCount: number;
+  errorCount: number;
+  successRate: number;
+  avgDurationMs: number | null;
+  activeConversations: number;
+  byProvider: Record<string, number>;
+  byModel: Record<string, number>;
 }
 
 export function LogsPanel() {
@@ -85,8 +86,8 @@ export function LogsPanel() {
     return 'bg-yellow-900/30 text-yellow-400';
   };
 
-  const formatDuration = (ms: number | null) => {
-    if (ms === null) return '-';
+  const formatDuration = (ms: number | null | undefined) => {
+    if (ms === null || ms === undefined) return '-';
     if (ms < 1000) return `${ms}ms`;
     return `${(ms / 1000).toFixed(1)}s`;
   };
@@ -100,23 +101,23 @@ export function LogsPanel() {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
             <div className="text-xs text-zinc-400">总请求</div>
-            <div className="text-xl font-semibold text-zinc-100">{stats.total_requests}</div>
+            <div className="text-xl font-semibold text-zinc-100">{stats.totalRequests}</div>
           </div>
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
             <div className="text-xs text-zinc-400">成功率</div>
             <div className="text-xl font-semibold text-zinc-100">
-              {(stats.success_rate ?? 0).toFixed(1)}%
+              {(stats.successRate ?? 0).toFixed(1)}%
             </div>
           </div>
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
             <div className="text-xs text-zinc-400">平均耗时</div>
             <div className="text-xl font-semibold text-zinc-100">
-              {formatDuration(stats.avg_duration_ms)}
+              {formatDuration(stats.avgDurationMs)}
             </div>
           </div>
           <div className="bg-zinc-800/50 border border-zinc-700 rounded-xl p-3">
             <div className="text-xs text-zinc-400">错误数</div>
-            <div className="text-xl font-semibold text-red-400">{stats.error_count}</div>
+            <div className="text-xl font-semibold text-red-400">{stats.errorCount}</div>
           </div>
         </div>
       )}
