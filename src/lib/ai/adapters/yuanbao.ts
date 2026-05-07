@@ -8,9 +8,11 @@ import { createHmac, createHash, randomBytes } from "crypto";
 const BASE_URL = "https://yuanbao.tencent.com";
 const AGENT_ID = "naQivTmsDa";
 
-/** 清理元宝自定义标记 */
+/** 清理元宝自定义标记（@注解 + citation 引用） */
 function cleanYuanbaoContent(text: string): string {
-  return text.replace(/\[\]\(@[a-zA-Z_]+=[a-zA-Z0-9_]+\)/g, "");
+  return text
+    .replace(/\[\]\(@[a-zA-Z_]+=[a-zA-Z0-9_]+\)/g, "")
+    .replace(/\[citation:\d+\]/gi, "");
 }
 
 /** 元宝凭据字段 */
@@ -95,18 +97,6 @@ function buildChatPayload(
     offsetOfHour: 8,
     offsetOfMinute: 0,
   };
-}
-
-/** 解析 SSE 行，提取 data 内容 */
-function parseSSELines(chunk: string): string[] {
-  const results: string[] = [];
-  for (const line of chunk.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("data: ")) {
-      results.push(trimmed.slice(6));
-    }
-  }
-  return results;
 }
 
 /** 处理单个 SSE data 事件，转换为 ChatDelta */
@@ -280,6 +270,19 @@ export class YuanbaoAdapter implements ChatAdapter {
     const reader = chatResp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    // 文本累加器：累积 text 事件内容，批量清洗后输出（解决 citation 标记跨 chunk 问题）
+    let textBuffer = "";
+    const FLUSH_THRESHOLD = 40; // 字符数阈值
+
+    const flushTextBuffer = function*(): Generator<ChatDelta> {
+      if (textBuffer) {
+        const cleaned = cleanYuanbaoContent(textBuffer);
+        textBuffer = "";
+        if (cleaned) {
+          yield { content: cleaned };
+        }
+      }
+    };
 
     try {
       while (true) {
@@ -287,23 +290,42 @@ export class YuanbaoAdapter implements ChatAdapter {
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
-        const dataItems = parseSSELines(buffer);
-        buffer = ""; // SSE 行已处理，清空缓冲
 
-        for (const data of dataItems) {
+        // 只处理完整的行，保留最后不完整的部分
+        const lines = buffer.split("\n");
+        const incompleteLine = buffer.endsWith("\n") ? "" : (lines.pop() ?? "");
+        buffer = incompleteLine;
+
+        // 提取 data: 行并处理
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data: ")) continue;
+          const data = trimmed.slice(6);
+
           const delta = processSSEData(data);
           if (delta) {
-            // meta 事件后继续读，直到 [DONE]
+            // 流结束信号
             if (delta.finish_reason === "stop") {
-              // 等待 [DONE] 才真正结束，这里不 yield finish_reason
-              // 先检查是否已经到 [DONE]
+              // 先 flush 文本缓冲
+              yield* flushTextBuffer();
               if (data === "[DONE]") {
                 yield { finish_reason: "stop" };
                 return;
               }
-              // meta 事件，可能有 [DONE] 跟随
               continue;
             }
+
+            // text 类型 → 累积到缓冲，达到阈值时 flush
+            if (delta.content !== undefined) {
+              textBuffer += delta.content;
+              if (textBuffer.length >= FLUSH_THRESHOLD) {
+                yield* flushTextBuffer();
+              }
+              continue;
+            }
+
+            // 非 text 类型 → 先 flush 文本缓冲，再输出当前 delta
+            yield* flushTextBuffer();
             yield delta;
           }
         }
@@ -311,6 +333,9 @@ export class YuanbaoAdapter implements ChatAdapter {
     } finally {
       reader.releaseLock();
     }
+
+    // 流结束前 flush 残留文本
+    yield* flushTextBuffer();
 
     // 流结束但没收到 finish_reason，补一个
     yield { finish_reason: "stop" };
