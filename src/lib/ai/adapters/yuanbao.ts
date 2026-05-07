@@ -122,7 +122,10 @@ function processSSEData(data: string): ChatDelta | null {
 
   // 文本输出
   if (type === "text" && typeof json.msg === "string") {
-    return { content: json.msg as string };
+    // 过滤元宝自定义标记，如 [](@mark_underline=1)
+    const cleaned = (json.msg as string).replace(/\[\]\(@[a-zA-Z_]+=\d+\)/g, "");
+    if (cleaned) return { content: cleaned };
+    return null;
   }
 
   // 深度思考
