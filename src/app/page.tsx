@@ -7,11 +7,11 @@ import { ConversationsPanel } from './components/conversations-panel';
 import { LogsPanel } from './components/logs-panel';
 
 interface Stats {
-  total_requests: number;
-  success_count: number;
-  error_count: number;
-  success_rate: number;
-  avg_duration_ms: number | null;
+  totalRequests: number;
+  successCount: number;
+  errorCount: number;
+  successRate: number;
+  avgDurationMs: number | null;
 }
 
 function Dashboard() {
@@ -89,21 +89,21 @@ function Dashboard() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <StatCard
                 title="总请求"
-                value={stats?.total_requests != null ? String(stats.total_requests) : '-'}
+                value={stats?.totalRequests != null ? String(stats.totalRequests) : '-'}
                 subtitle="全部请求次数"
               />
               <StatCard
                 title="成功率"
-                value={stats?.success_rate != null ? `${stats.success_rate.toFixed(1)}%` : '-'}
-                subtitle={`${stats?.success_count ?? 0} 成功 / ${stats?.error_count ?? 0} 失败`}
+                value={stats?.successRate != null ? `${(stats.successRate ?? 0).toFixed(1)}%` : '-'}
+                subtitle={`${stats?.successCount ?? 0} 成功 / ${stats?.errorCount ?? 0} 失败`}
               />
               <StatCard
                 title="平均耗时"
                 value={
-                  stats?.avg_duration_ms
-                    ? stats.avg_duration_ms < 1000
-                      ? `${Math.round(stats.avg_duration_ms)}ms`
-                      : `${(stats.avg_duration_ms / 1000).toFixed(1)}s`
+                  stats?.avgDurationMs
+                    ? stats.avgDurationMs < 1000
+                      ? `${Math.round(stats.avgDurationMs)}ms`
+                      : `${(stats.avgDurationMs / 1000).toFixed(1)}s`
                     : '-'
                 }
                 subtitle="请求响应时间"
