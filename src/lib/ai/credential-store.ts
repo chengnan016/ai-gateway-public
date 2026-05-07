@@ -36,10 +36,11 @@ export async function getActiveCredentials(
   return (data as CredentialRecord[]) ?? [];
 }
 
-/** 轮询选择凭据：选 last_used_at 最早的（或从未使用的） */
+/** 轮询选择凭据：选 last_used_at 最早的（或从未使用的），排除指定 ID */
 export async function selectCredential(
   provider: Provider,
-  preferId?: number
+  preferId?: number,
+  excludeIds: number[] = []
 ): Promise<CredentialRecord> {
   // 指定凭据 ID
   if (preferId !== undefined) {
@@ -60,12 +61,13 @@ export async function selectCredential(
     return data as CredentialRecord;
   }
 
-  // 轮询选择
+  // 轮询选择（排除已失败的凭据）
   const all = await getActiveCredentials(provider);
-  if (all.length === 0) {
+  const available = all.filter((c) => !excludeIds.includes(c.id));
+  if (available.length === 0) {
     throw new Error(`No active credentials for provider: ${provider}`);
   }
-  return all[0]; // last_used_at 最早的
+  return available[0]; // last_used_at 最早的
 }
 
 /** 更新凭据的 last_used_at */

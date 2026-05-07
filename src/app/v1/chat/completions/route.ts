@@ -9,7 +9,11 @@ import { selectCredential, getCredentialById, touchCredential, markCredentialIna
 import { createServiceClient } from "@/storage/database/supabase-client";
 import { KimiAdapter } from "@/lib/ai/adapters/kimi";
 import { YuanbaoAdapter } from "@/lib/ai/adapters/yuanbao";
+import { checkRateLimit, getRateLimitHeaders } from "@/lib/ai/rate-limit";
 import { randomUUID } from "crypto";
+
+/** 新建对话时最大重试次数（切换凭据重试） */
+const MAX_RETRY = 2;
 
 export const maxDuration = 300;
 
@@ -88,6 +92,29 @@ export async function POST(request: NextRequest) {
 
     const userMessage = extractUserMessage(messages);
 
+    // ---- 1.5 限流检查 ----
+    const clientIp = getClientIp(request);
+    const rateLimitResult = checkRateLimit(clientIp, modelId);
+    if (!rateLimitResult.allowed) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            message: `Rate limit exceeded. Retry after ${Math.ceil(rateLimitResult.retryAfterMs / 1000)} seconds.`,
+            type: "rate_limit_error",
+            code: "rate_limit_error",
+          },
+        }),
+        {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": String(Math.ceil(rateLimitResult.retryAfterMs / 1000)),
+            ...getRateLimitHeaders(clientIp, modelId),
+          },
+        }
+      );
+    }
+
     // ---- 2. 检查 x-conversation-id → 分支处理 ----
     const convIdHeader = request.headers.get("x-conversation-id");
     let isContinue = false;
@@ -133,9 +160,10 @@ export async function POST(request: NextRequest) {
 
     // ---- 3. 获取凭据 ----
     let cred: Awaited<ReturnType<typeof selectCredential>>;
+    const excludedCredIds: number[] = []; // 重试时排除的凭据
 
     if (isContinue) {
-      // 继续对话：使用绑定凭据
+      // 继续对话：使用绑定凭据（不重试）
       const boundCred = await getCredentialById(credentialId);
       if (!boundCred) {
         return errorResponse("authentication_error", "Bound credential no longer exists", 401);
@@ -145,36 +173,93 @@ export async function POST(request: NextRequest) {
       }
       cred = boundCred;
     } else {
-      // 新建对话：选择凭据（轮询 or 指定）
+      // 新建对话：选择凭据（支持重试）
       const preferCredId = request.headers.get("x-credential-id");
       try {
-        cred = await selectCredential(provider, preferCredId ? parseInt(preferCredId, 10) : undefined);
+        cred = await selectCredential(provider, preferCredId ? parseInt(preferCredId, 10) : undefined, excludedCredIds);
       } catch {
         return errorResponse("authentication_error", `No active credentials for provider: ${provider}`, 401);
       }
     }
 
-    // 更新 last_used_at
-    await touchCredential(cred.id);
-    logCredentialId = cred.id;
+    // ---- 3.5 Token 自动刷新 + 凭据预检（新建对话时可重试） ----
+    let effectiveCred = cred;
+    const adapter = provider === "kimi" ? new KimiAdapter() : new YuanbaoAdapter();
 
-    // ---- 3.5 Token 自动刷新（Kimi） ----
-    if (provider === "kimi") {
-      const kimiAdapter = new KimiAdapter();
-      const refreshResult = await kimiAdapter.ensureFreshToken(cred.credentials, cred.id);
-      if (refreshResult.refreshed) {
-        // 刷新成功，用新 token 替换凭据
-        cred.credentials = {
-          ...cred.credentials,
-          access_token: refreshResult.access_token,
-          refresh_token: refreshResult.refresh_token,
-        };
+    /** 判断是否为鉴权类错误（可重试） */
+    function isAuthError(err: unknown): boolean {
+      const msg = err instanceof Error ? err.message : String(err);
+      return msg.includes("HTTP 401") || msg.includes("已过期") || msg.includes("token") || msg.includes("HTTP 403");
+    }
+
+    if (!isContinue) {
+      // 新建对话：凭据预检 + 重试
+      let validated = false;
+      for (let attempt = 0; attempt <= MAX_RETRY; attempt++) {
+        try {
+          // Token 自动刷新（Kimi）
+          if (provider === "kimi") {
+            const kimiAdapter = new KimiAdapter();
+            const refreshResult = await kimiAdapter.ensureFreshToken(effectiveCred.credentials, effectiveCred.id);
+            if (refreshResult.refreshed) {
+              effectiveCred.credentials = {
+                ...effectiveCred.credentials,
+                access_token: refreshResult.access_token,
+                refresh_token: refreshResult.refresh_token,
+              };
+            }
+          }
+
+          // 预检凭据
+          await adapter.validateCredentials(effectiveCred.credentials);
+          validated = true;
+          break;
+        } catch (err) {
+          if (isAuthError(err) && attempt < MAX_RETRY) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn(`[AI Gateway] 凭据 #${effectiveCred.id} 预检失败，切换凭据重试 (${attempt + 1}/${MAX_RETRY}): ${msg}`);
+            await markCredentialInactive(effectiveCred.id, `预检失败: ${msg}`);
+            excludedCredIds.push(effectiveCred.id);
+
+            try {
+              effectiveCred = await selectCredential(provider, undefined, excludedCredIds);
+            } catch {
+              return errorResponse("authentication_error", `All credentials failed for provider: ${provider}`, 401);
+            }
+          } else {
+            // 非鉴权错误或已达到重试上限
+            if (isAuthError(err)) {
+              await markCredentialInactive(effectiveCred.id, `预检失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            return errorResponse("authentication_error", `Credential validation failed: ${err instanceof Error ? err.message : String(err)}`, 401);
+          }
+        }
+      }
+
+      if (!validated) {
+        return errorResponse("authentication_error", `All credentials failed for provider: ${provider}`, 401);
+      }
+
+      // 更新 last_used_at
+      await touchCredential(effectiveCred.id);
+      logCredentialId = effectiveCred.id;
+    } else {
+      // 继续对话：不做预检（凭据已在使用中），只刷新 token
+      if (provider === "kimi") {
+        const kimiAdapter = new KimiAdapter();
+        const refreshResult = await kimiAdapter.ensureFreshToken(effectiveCred.credentials, effectiveCred.id);
+        if (refreshResult.refreshed) {
+          effectiveCred.credentials = {
+            ...effectiveCred.credentials,
+            access_token: refreshResult.access_token,
+            refresh_token: refreshResult.refresh_token,
+          };
+        }
       }
     }
 
     // ---- 4. 构建 Adapter 并启动流 ----
     const chatId = generateChatId();
-    const adapter = provider === "kimi" ? new KimiAdapter() : new YuanbaoAdapter();
 
     // 启动 SSE 流
     const encoder = new TextEncoder();
@@ -194,7 +279,7 @@ export async function POST(request: NextRequest) {
             thinking: finalThinking,
             search: finalSearch,
             conversationId: isContinue ? platformConvId : "",
-            credentials: cred.credentials,
+            credentials: effectiveCred.credentials,
           };
 
           for await (const delta of adapter.chat(chatParams)) {
@@ -233,8 +318,8 @@ export async function POST(request: NextRequest) {
           controller.enqueue(encoder.encode(formatSSEDone()));
 
           // 鉴权类错误 → 自动标记凭据不可用
-          if (message.includes("HTTP 401") || message.includes("已过期") || message.includes("token")) {
-            markCredentialInactive(cred.id, `对话失败: ${message}`).catch(() => {});
+          if (isAuthError(err)) {
+            markCredentialInactive(effectiveCred.id, `对话失败: ${message}`).catch(() => {});
           }
         } finally {
           controller.close();
@@ -260,7 +345,7 @@ export async function POST(request: NextRequest) {
             provider,
             isContinue ? platformConvId : (platformConvIdFromStream || ""),
             modelId,
-            cred.id,
+            effectiveCred.id,
             isContinue,
             dbConversationId
           ).catch((err) => {
@@ -277,6 +362,7 @@ export async function POST(request: NextRequest) {
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
         "x-conversation-id": openaiConvId,
+        ...getRateLimitHeaders(getClientIp(request), logModel),
       },
     });
   } catch (err) {
