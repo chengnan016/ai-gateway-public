@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/storage/database/supabase-client';
 
+const SELECT_FIELDS = 'id, name, description, file_key, created_at, updated_at';
+
 export async function GET(request: NextRequest) {
   const client = getSupabaseClient();
 
@@ -10,7 +12,7 @@ export async function GET(request: NextRequest) {
 
   const { data, error } = await client
     .from('tests')
-    .select('id, name, description, created_at, updated_at')
+    .select(SELECT_FIELDS)
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
@@ -25,16 +27,19 @@ export async function POST(request: NextRequest) {
   const client = getSupabaseClient();
 
   const body = await request.json();
-  const { name, description } = body;
+  const { name, description, file_key } = body;
 
   if (!name) {
     return NextResponse.json({ error: 'name 字段必填' }, { status: 400 });
   }
 
+  const insertData: Record<string, string | undefined> = { name, description };
+  if (file_key !== undefined) insertData.file_key = file_key;
+
   const { data, error } = await client
     .from('tests')
-    .insert({ name, description })
-    .select('id, name, description, created_at, updated_at');
+    .insert(insertData)
+    .select(SELECT_FIELDS);
 
   if (error) {
     return NextResponse.json({ error: `创建失败: ${error.message}` }, { status: 500 });

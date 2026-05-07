@@ -13,6 +13,7 @@ export const tests = pgTable(
 		id: serial().primaryKey(),
 		name: varchar("name", { length: 255 }).notNull(),
 		description: text("description"),
+		file_key: varchar("file_key", { length: 512 }),
 		created_at: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 		updated_at: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 	},
