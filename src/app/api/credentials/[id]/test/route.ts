@@ -60,8 +60,12 @@ export async function GET(
 
   try {
     const adapter = getAdapter(record.provider);
-    await adapter.validateCredentials(record.credentials);
-    return NextResponse.json({ valid: true });
+    const userInfo = await adapter.getUserInfo(record.credentials);
+    return NextResponse.json({
+      valid: true,
+      platform_user_id: userInfo.userId,
+      nickname: userInfo.nickname,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown error";
     return NextResponse.json({ valid: false, reason: message });

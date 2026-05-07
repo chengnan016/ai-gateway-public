@@ -2,7 +2,7 @@
 // 元宝 Hy3 Adapter — SSE 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, PlatformUserInfo } from "../types";
 
 const BASE_URL = "https://yuanbao.tencent.com";
 const AGENT_ID = "naQivTmsDa";
@@ -165,6 +165,28 @@ export class YuanbaoAdapter implements ChatAdapter {
     if (data.status !== 2) {
       throw new Error("元宝 Cookie 已失效");
     }
+  }
+
+  async getUserInfo(credentials: Record<string, string>): Promise<PlatformUserInfo> {
+    const creds = credentials as unknown as YuanbaoCreds;
+    const headers = buildHeaders(creds);
+    const resp = await fetch(`${BASE_URL}/api/getuserinfo`, { headers });
+    if (!resp.ok) {
+      throw new Error(`获取元宝用户信息失败: HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as {
+      status?: number;
+      userId?: string;
+      nickName?: string;
+      userName?: string;
+    };
+    if (data.status !== 2) {
+      throw new Error("元宝 Cookie 已失效");
+    }
+    if (!data.userId) {
+      throw new Error("元宝用户信息缺少 userId 字段");
+    }
+    return { userId: data.userId, nickname: data.nickName ?? data.userName ?? data.userId };
   }
 
   async *chat(params: ChatParams): AsyncGenerator<ChatDelta> {

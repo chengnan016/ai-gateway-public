@@ -26,10 +26,20 @@ export interface ChatParams {
   credentials: Record<string, string>;
 }
 
+/** 平台用户信息 */
+export interface PlatformUserInfo {
+  /** 平台用户唯一 ID */
+  userId: string;
+  /** 用户昵称 */
+  nickname: string;
+}
+
 /** ChatAdapter 接口 */
 export interface ChatAdapter {
   /** 预检凭据是否可用，不可用则抛错 */
   validateCredentials(credentials: Record<string, string>): Promise<void>;
+  /** 获取平台用户信息（用于凭据绑定和去重） */
+  getUserInfo(credentials: Record<string, string>): Promise<PlatformUserInfo>;
   /** 执行对话，yield 增量 delta */
   chat(params: ChatParams): AsyncGenerator<ChatDelta>;
 }

@@ -4,6 +4,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceClient } from "@/storage/database/supabase-client";
+import { getAdapter } from "@/lib/ai/adapters/base";
 
 /** 验证 ADMIN_TOKEN（开发环境未配置时放行） */
 function verifyAdmin(request: NextRequest): NextResponse | null {
@@ -57,20 +58,6 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({ data: masked });
 }
 
-/** 从凭据字段中提取平台用户 ID */
-function extractPlatformUserId(
-  provider: string,
-  credentials: Record<string, string>
-): string | null {
-  if (provider === "kimi") {
-    return credentials.traffic_id ?? null;
-  }
-  if (provider === "yuanbao") {
-    return credentials.hy_user ?? null;
-  }
-  return null;
-}
-
 /** POST /api/credentials — 添加凭据（同 provider+platform_user_id 自动更新） */
 export async function POST(request: NextRequest) {
   const authErr = verifyAdmin(request);
@@ -122,48 +109,61 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // 提取平台用户 ID
-  const platformUserId = extractPlatformUserId(provider, credentials);
+  // 调用平台接口获取真实用户信息
+  const adapter = getAdapter(provider as "kimi" | "yuanbao");
+  let platformUserId: string;
+  let platformNickname: string;
+
+  try {
+    const userInfo = await adapter.getUserInfo(credentials);
+    platformUserId = userInfo.userId;
+    platformNickname = userInfo.nickname;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "获取用户信息失败";
+    return NextResponse.json(
+      { error: `凭据验证失败: ${msg}` },
+      { status: 401 }
+    );
+  }
 
   const client = createServiceClient();
 
   // Upsert 逻辑：同 provider + platform_user_id 存在则更新
-  if (platformUserId) {
-    const { data: existing } = await client
+  const { data: existing } = await client
+    .from("credentials")
+    .select("id")
+    .eq("provider", provider)
+    .eq("platform_user_id", platformUserId)
+    .maybeSingle();
+
+  if (existing) {
+    // 更新已有凭据
+    const updates: Record<string, unknown> = {
+      credentials,
+      is_active: true,
+      updated_at: new Date().toISOString(),
+    };
+    // label: 传了就用传入的，没传则用平台昵称
+    updates.label = label ?? platformNickname;
+
+    const { data, error } = await client
       .from("credentials")
-      .select("id")
-      .eq("provider", provider)
-      .eq("platform_user_id", platformUserId)
-      .maybeSingle();
+      .update(updates)
+      .eq("id", existing.id)
+      .select()
+      .single();
 
-    if (existing) {
-      // 更新已有凭据
-      const updates: Record<string, unknown> = {
-        credentials,
-        is_active: true,
-        updated_at: new Date().toISOString(),
-      };
-      if (label !== undefined) updates.label = label;
-
-      const { data, error } = await client
-        .from("credentials")
-        .update(updates)
-        .eq("id", existing.id)
-        .select()
-        .single();
-
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 500 });
-      }
-
-      return NextResponse.json({
-        data: {
-          ...data,
-          credentials: maskCredentials(data.credentials as Record<string, string>),
-        },
-        action: "updated",
-      });
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 500 });
     }
+
+    return NextResponse.json({
+      data: {
+        ...data,
+        credentials: maskCredentials(data.credentials as Record<string, string>),
+      },
+      action: "updated",
+    });
   }
 
   // 新建凭据
@@ -172,7 +172,7 @@ export async function POST(request: NextRequest) {
     .insert({
       provider,
       platform_user_id: platformUserId,
-      label: label ?? null,
+      label: label ?? platformNickname,
       credentials,
     })
     .select()

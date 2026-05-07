@@ -2,7 +2,7 @@
 // Kimi K2 Adapter — Connect Streaming 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, PlatformUserInfo } from "../types";
 
 const BASE_URL = "https://www.kimi.com";
 const FILE_API_BASE = "https://www.kimi.com/apiv2-files";
@@ -241,6 +241,24 @@ export class KimiAdapter implements ChatAdapter {
       if (e instanceof Error && e.message.includes("已过期")) throw e;
       // 解析失败不阻止，交给实际请求验证
     }
+  }
+
+  async getUserInfo(credentials: Record<string, string>): Promise<PlatformUserInfo> {
+    const creds = credentials as unknown as KimiCreds;
+    const resp = await fetch("https://kimi.moonshot.cn/api/user", {
+      headers: {
+        Authorization: `Bearer ${creds.access_token}`,
+        "x-msh-platform": "web",
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`获取 Kimi 用户信息失败: HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as { id?: string; name?: string };
+    if (!data.id) {
+      throw new Error("Kimi 用户信息缺少 id 字段");
+    }
+    return { userId: data.id, nickname: data.name ?? data.id };
   }
 
   async *chat(params: ChatParams): AsyncGenerator<ChatDelta> {
