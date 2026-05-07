@@ -1,5 +1,4 @@
 import { pgTable, serial, varchar, text, timestamp, integer, boolean, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core"
-import { sql } from "drizzle-orm"
 
 
 export const healthCheck = pgTable("health_check", {

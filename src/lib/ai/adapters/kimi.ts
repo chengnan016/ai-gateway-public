@@ -2,10 +2,10 @@
 // Kimi K2 Adapter — Connect Streaming 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams, PlatformUserInfo } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo } from "../types";
 
 const BASE_URL = "https://www.kimi.com";
-const FILE_API_BASE = "https://www.kimi.com/apiv2-files";
+// const FILE_API_BASE = "https://www.kimi.com/apiv2-files"; // 文件上传预留
 
 /** Kimi 凭据字段 */
 interface KimiCreds {
@@ -462,5 +462,55 @@ export class KimiAdapter implements ChatAdapter {
 
     // 流结束但没收到 finish_reason，补一个
     yield { finish_reason: "stop" };
+  }
+
+  /** 获取对话历史消息 */
+  async getConversationMessages(
+    conversationId: string,
+    credentials: Record<string, string>
+  ): Promise<ChatMessage[]> {
+    const creds = credentials as unknown as KimiCreds;
+    const res = await fetch(`${BASE_URL}/apiv2/kimi.gateway.chat.v1.ChatService/ListMessages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${creds.access_token}`,
+      },
+      body: JSON.stringify({ chat_id: conversationId, page_size: 100 }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`获取 Kimi 对话历史失败: HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    const messages: ChatMessage[] = [];
+
+    for (const msg of data.messages || []) {
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      if (msg.status === "MESSAGE_STATUS_GENERATING") continue;
+
+      let content = "";
+      let reasoning_content: string | undefined;
+
+      for (const block of msg.blocks || []) {
+        if (block.text?.content) {
+          content += block.text.content;
+        } else if (block.think?.content) {
+          reasoning_content = (reasoning_content || "") + block.think.content;
+        }
+      }
+
+      if (content || reasoning_content) {
+        messages.push({
+          role: msg.role as "user" | "assistant",
+          content: content || "",
+          reasoning_content,
+          created_at: msg.create_time,
+        });
+      }
+    }
+
+    return messages;
   }
 }

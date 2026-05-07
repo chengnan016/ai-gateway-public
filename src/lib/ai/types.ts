@@ -34,6 +34,16 @@ export interface PlatformUserInfo {
   nickname: string;
 }
 
+/** 对话历史消息 */
+export interface ChatMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+  /** 思考内容（如有） */
+  reasoning_content?: string;
+  /** 消息时间 */
+  created_at?: string;
+}
+
 /** ChatAdapter 接口 */
 export interface ChatAdapter {
   /** 预检凭据是否可用，不可用则抛错 */
@@ -42,6 +52,11 @@ export interface ChatAdapter {
   getUserInfo(credentials: Record<string, string>): Promise<PlatformUserInfo>;
   /** 执行对话，yield 增量 delta */
   chat(params: ChatParams): AsyncGenerator<ChatDelta>;
+  /** 获取对话历史消息 */
+  getConversationMessages(
+    conversationId: string,
+    credentials: Record<string, string>
+  ): Promise<ChatMessage[]>;
 }
 
 /** 模型配置 */

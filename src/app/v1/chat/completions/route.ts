@@ -3,7 +3,7 @@
 // ============================================================
 
 import { NextRequest } from "next/server";
-import { MODEL_MAP, type Provider } from "@/lib/ai/types";
+import { MODEL_MAP } from "@/lib/ai/types";
 import { generateChatId, formatSSEChunk, formatSSEDone, formatSSEError } from "@/lib/ai/sse-writer";
 import { selectCredential, getCredentialById, touchCredential, markCredentialInactive } from "@/lib/ai/credential-store";
 import { createServiceClient } from "@/storage/database/supabase-client";
@@ -289,7 +289,7 @@ export async function POST(request: NextRequest) {
             }
 
             // 过滤掉 platformConvId 和 finish_reason（由 route 统一发送 stop）
-            const { platformConvId: _p, finish_reason: _f, ...clientDelta } = delta as ChatDelta & { platformConvId?: string };
+            const { platformConvId: _platformConvId, finish_reason: _finishReason, ...clientDelta } = delta as ChatDelta & { platformConvId?: string };
 
             // 跳过空 delta（如仅含 platformConvId 的帧）
             if (!clientDelta.content && !clientDelta.reasoning_content) continue;

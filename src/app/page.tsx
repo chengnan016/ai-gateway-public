@@ -118,8 +118,8 @@ export default function Dashboard() {
       if (credRes.ok) { const d = await credRes.json(); setCredentials(d.data || []); }
       if (convRes.ok) { const d = await convRes.json(); setConversations(d.data || []); }
       if (logsRes.ok) { const d = await logsRes.json(); setLogs(d.data || []); }
-    } catch (err) {
-      console.error("Failed to fetch dashboard data:", err);
+    } catch {
+      console.error("Failed to fetch dashboard data:");
     } finally {
       setLoading(false);
     }

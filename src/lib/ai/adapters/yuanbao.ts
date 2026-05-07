@@ -2,10 +2,15 @@
 // 元宝 Hy3 Adapter — SSE 协议
 // ============================================================
 
-import type { ChatAdapter, ChatDelta, ChatParams, PlatformUserInfo } from "../types";
+import type { ChatAdapter, ChatDelta, ChatParams, ChatMessage, PlatformUserInfo } from "../types";
 
 const BASE_URL = "https://yuanbao.tencent.com";
 const AGENT_ID = "naQivTmsDa";
+
+/** 清理元宝自定义标记 */
+function cleanYuanbaoContent(text: string): string {
+  return text.replace(/\[\]\(@[a-zA-Z_]+=\d+\)/g, "");
+}
 
 /** 元宝凭据字段 */
 interface YuanbaoCreds {
@@ -122,8 +127,8 @@ function processSSEData(data: string): ChatDelta | null {
 
   // 文本输出
   if (type === "text" && typeof json.msg === "string") {
-    // 过滤元宝自定义标记，如 [](@mark_underline=1)
-    const cleaned = (json.msg as string).replace(/\[\]\(@[a-zA-Z_]+=\d+\)/g, "");
+    // 过滤元宝自定义标记
+    const cleaned = cleanYuanbaoContent(json.msg as string);
     if (cleaned) return { content: cleaned };
     return null;
   }
@@ -297,5 +302,84 @@ export class YuanbaoAdapter implements ChatAdapter {
 
     // 流结束但没收到 finish_reason，补一个
     yield { finish_reason: "stop" };
+  }
+
+  /** 获取对话历史消息 */
+  async getConversationMessages(
+    conversationId: string,
+    credentials: Record<string, string>
+  ): Promise<ChatMessage[]> {
+    const creds = credentials as unknown as YuanbaoCreds;
+    const res = await fetch(
+      `${BASE_URL}/api/user/agent/conversation/v1/detail`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `hy_user=${creds.hy_user}; hy_token=${creds.hy_token}; hy_source=${creds.hy_source || "web"}`,
+        },
+        body: JSON.stringify({ conversationId }),
+      }
+    );
+
+    if (!res.ok) {
+      throw new Error(`获取元宝对话历史失败: HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    const messages: ChatMessage[] = [];
+
+    // 元宝对话历史格式：convs 数组，每条含 speechesV2
+    const convs = data?.convs || data?.data?.messages || [];
+    for (const conv of convs) {
+      const isUser = conv.speaker === "user";
+      const isAI = conv.speaker === "ai";
+      if (!isUser && !isAI) continue;
+
+      const role = isUser ? "user" : "assistant";
+      let content = "";
+      let reasoning_content: string | undefined;
+
+      // speechesV2 格式
+      const speeches = conv.speechesV2 || [];
+      for (const speech of speeches) {
+        if (!speech.content || !Array.isArray(speech.content)) continue;
+        for (const part of speech.content) {
+          if (part.type === "text" && part.msg) {
+            content += cleanYuanbaoContent(part.msg);
+          } else if (part.type === "deepSearch" && part.contents && Array.isArray(part.contents)) {
+            for (const c of part.contents) {
+              if (c.type === "text" && c.msg) {
+                reasoning_content = (reasoning_content || "") + cleanYuanbaoContent(c.msg) + "\n";
+              }
+            }
+          }
+        }
+      }
+
+      // 兼容旧格式：content 字符串/数组
+      if (!content && typeof conv.content === "string") {
+        content = cleanYuanbaoContent(conv.content);
+      } else if (!content && Array.isArray(conv.content)) {
+        for (const part of conv.content) {
+          if (part.type === "text" && part.text) {
+            content += cleanYuanbaoContent(part.text);
+          } else if (part.type === "thinking" && part.text) {
+            reasoning_content = (reasoning_content || "") + part.text;
+          }
+        }
+      }
+
+      if (content || reasoning_content) {
+        messages.push({
+          role: role as "user" | "assistant",
+          content: content || "",
+          reasoning_content,
+          created_at: conv.createdAt || conv.createTime,
+        });
+      }
+    }
+
+    return messages;
   }
 }
